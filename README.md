@@ -16,11 +16,10 @@ Each page has a **"&lt;/&gt; Show code"** button that opens a *barebones* versio
 (HTML + one `<style>` + one `<script>` + OpenCV.js, nothing else) with numbered comments, which you can copy, save and
 open in a browser.
 
-> [!IMPORTANT]
-> **For learning only.** These examples are educational material: they show how computer-vision methods work, step by
-> step, on sample data. They are not products and are not intended, tested or supported for commercial or production
-> use. Before using any part of this repository in a commercial product, check the licences, patents and third-party
-> rights yourself; see [Intended use](#intended-use).
+> [!NOTE]
+> These examples are for learning: they show step by step how computer-vision methods work. They are not
+> production-ready and come with no warranty (see [LICENSE](LICENSE)). Before reusing anything commercially, check the
+> licences of the code, models and media ([CREDITS.md](CREDITS.md)) and see [Intended use](#intended-use).
 
 ## Contents
 - [Basics](#basics) (6)
