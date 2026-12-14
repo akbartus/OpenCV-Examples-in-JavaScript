@@ -117,7 +117,6 @@ This repository is a learning resource: for studying, teaching and experimenting
 - **Media licences.** Sample images and videos keep their own licences (CC0, CC BY, CC BY-SA and others, listed in
   [CREDITS.md](CREDITS.md)). Some require attribution or share-alike, and photos of people can carry personality rights.
   Reuse them only under their own terms.
-- **Trademarks.** Names of products or organisations are used only to describe them.
 
 ## Credits and licences
 
