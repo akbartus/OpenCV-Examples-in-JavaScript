@@ -74,7 +74,7 @@ open in a browser.
 
 ## Contents
 """ + '\n'.join(f"- [{s}](#{re.sub(r'[^a-z0-9 -]', '', s.lower()).replace(' ', '-')}) ({len(t)})" for s, t in sections) + """
-- [Custom OpenCV.js build](#custom-opencvjs-build) · [Repository layout](#repository-layout) · [Credits and licences](#credits-and-licences)
+- [Custom OpenCV.js build](#custom-opencvjs-build) · [Repository layout](#repository-layout)
 """]
 
 for name, tiles in sections:
@@ -105,14 +105,6 @@ cv = await cv;
 - `tools/` — thumbnail and README generators, scripts that drew the generated sample images
 - `custom_opencv_build/` — how `opencv_rapid.js` is built
 - `third_party_licenses/` — licence texts of MIT-licensed projects whose media or ideas are used
-
-## Credits and licences
-
-Code in this repository: MIT (see [LICENSE](LICENSE)). Sample images, videos and 3D models come from the OpenCV project,
-Wikimedia Commons, the SmartDoc 2015 dataset, the Khronos glTF sample models and other openly licensed sources; every
-file is listed with its author, licence and changes in **[CREDITS.md](CREDITS.md)**, and each page shows the credits for
-its own media. The bundled OpenCV build is Apache-2.0 (its LINEMOD, RGB-D and DPM parts are BSD).
-
 
 """)
 open(os.path.join(ROOT, 'README.md'), 'w', encoding='utf-8').write('\n'.join(out))
