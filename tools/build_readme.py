@@ -113,7 +113,6 @@ Wikimedia Commons, the SmartDoc 2015 dataset, the Khronos glTF sample models and
 file is listed with its author, licence and changes in **[CREDITS.md](CREDITS.md)**, and each page shows the credits for
 its own media. The bundled OpenCV build is Apache-2.0 (its LINEMOD, RGB-D and DPM parts are BSD).
 
-This project is not affiliated with or endorsed by OpenCV.org. OpenCV is a trademark of the Open Source Vision Foundation.
 
 """)
 open(os.path.join(ROOT, 'README.md'), 'w', encoding='utf-8').write('\n'.join(out))
