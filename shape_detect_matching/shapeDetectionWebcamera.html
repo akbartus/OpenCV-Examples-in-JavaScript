@@ -1,148 +1,232 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
-  <meta charset="utf-8">
-  <title>Shapes Recognition using WebCamera in OpenCV.js</title>
-  <!-- Import OpenCV.js library -->
-
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Shape detection (camera) · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
 </head>
 
 <body>
-  <video id="videoElement" autoplay></video>
-  <canvas id="myCanvas"></canvas>
+    <h1>Shape detection in live video</h1>
+    <p class="lead">The same pipeline as the image example, run on every video frame: a binary mask (Otsu threshold
+        for dark shapes on white paper, or a colour range for coloured pieces), contours, polygon approximation, and
+        the number of corners names the shape. Show the camera a sheet with dark shapes on white paper, or play the
+        sample (real footage of the blue wooden shapes of a Montessori geometry drawer).</p>
+    <span id="status">Loading OpenCV.js…</span>
 
-  <script type="text/javascript">
-    // Function to be called when OpenCV is ready
-    let opencvjs = document.createElement("script");
-    opencvjs.setAttribute("src", "https://docs.opencv.org/4.8.0/opencv.js");
-    opencvjs.onload = function () {
-      // run the contour detection code
-      cv['onRuntimeInitialized'] = () => {
-        onOpenCvReady()
-      };
-    }
-    document.body.appendChild(opencvjs);
+    <div class="toolbar">
+        <button id="btnSample" disabled>Play sample</button>
+        <button id="btnCam" disabled>Start camera</button>
+        <label>Shapes are
+            <select id="mode">
+                <option value="dark">dark on light paper (Otsu)</option>
+                <option value="blue">blue (colour range, sample)</option>
+            </select>
+        </label>
+        <label>Min area <input type="number" id="minArea" value="800" step="100"></label>
+        <label>Max area <input type="number" id="maxArea" value="20000" step="1000"></label>
+    </div>
+    <figure>
+        <canvas id="canvasOutput" width="640" height="360"></canvas>
+        <figcaption>Detected shapes. Sample video: excerpt (0:21-0:41) of
+            <a href="https://commons.wikimedia.org/wiki/File:2.2.4._Vie_sensorielle_premier_tiroir_de_g%C3%A9om%C3%A9trie.webm">"2.2.4.
+            Vie sensorielle premier tiroir de géométrie"</a> by Nelly Coroir, Wikimedia Commons,
+            <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>; trimmed, scaled to 640x360,
+            audio removed, re-encoded (H.264). The trimmed clip is under the same licence.</figcaption>
+    </figure>
+    <pre id="info"></pre>
 
+    <script>
+        /* ---------------------------------------------------------------------------------
+         * Frame sources (both fill the same RGBA Mat `frame`):
+         *   - the sample video: a real camera clip of blue wooden shapes (disc, square, triangle) on a table
+         *   - your camera (getUserMedia)
+         * Each source button is a toggle: click once to start, again to stop.
+         * --------------------------------------------------------------------------------- */
+        const $ = id => document.getElementById(id);
+        const SAMPLE = { url: 'shapes_montessori.mp4', fps: 25, mode: 'blue', minArea: 300, maxArea: 30000 };
+        let W = 640, H = 360, frame = null;
+        const stats = { frames: 0, framesWithShape: 0, labels: {} };
 
-    function onOpenCvReady() {
-      // Set up video element and canvas
-      const videoElement = document.getElementById('videoElement');
-      const canvas = document.getElementById('myCanvas');
-      const context = canvas.getContext('2d');
+        // ---------- frame sources ----------
+        const video = document.createElement('video');   // shared by the sample and the camera
+        video.muted = true; video.playsInline = true;
+        const grab = document.createElement('canvas');
+        const grabCtx = grab.getContext('2d', { willReadFrequently: true });
+        let kind = null, generation = 0, lastTime = -1;
 
-      // Function to process the video frame
-      function processVideo() {
-        // Capture a video frame
-        context.drawImage(videoElement, 0, 0, canvas.width, canvas.height);
-        let src = cv.imread(canvas);
-
-        // Convert to grayscale
-        let gray = new cv.Mat();
-        cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
-
-        // Apply thresholding to create a binary image
-        let thresh = new cv.Mat();
-        cv.threshold(gray, thresh, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
-
-        // Define kernel for morphological operations
-        let kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
-
-        // Apply morphological opening to remove noise
-        cv.morphologyEx(thresh, thresh, cv.MORPH_OPEN, kernel);
-
-        // Find contours
-        let contours = new cv.MatVector();
-        let hierarchy = new cv.Mat();
-        cv.findContours(thresh, contours, hierarchy, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE);
-
-        // Draw all contours and indicate their area
-        let color = new cv.Scalar(0, 255, 0, 255);
-        for (let i = 0; i < contours.size(); i++) {
-          let area = cv.contourArea(contours.get(i));
-
-          // Show only contours with area specified
-          if (area > 2000 && area < 20000) {
-            cv.drawContours(src, contours, i, color, 2, cv.LINE_8, hierarchy, 0);
-
-            // Approximate polygonal curve for the current contour
-            let approx = new cv.Mat();
-            cv.approxPolyDP(contours.get(i), approx, 0.01 * cv.arcLength(contours.get(i), true), true);
-            let numCorners = approx.rows;
-
-            // Determine the shape of the current contour
-            let shape = "unknown";
-            if (numCorners == 3) {
-              shape = "triangle";
-            } else if (numCorners == 4) {
-              let rect = cv.boundingRect(approx);
-              let aspectRatio = rect.width / rect.height;
-              if (aspectRatio >= 0.95 && aspectRatio <= 1.05) {
-                shape = "square";
-              } else {
-                shape = "rectangle";
-              }
-            } else if (numCorners == 5) {
-              shape = "pentagon";
-            } else if (numCorners == 6) {
-              shape = "hexagon";
-            } else if (numCorners == 7) {
-              shape = "heptagon";
-            } else if (numCorners == 8) {
-              shape = "octagon";
-            } else if (numCorners == 9) {
-              shape = "nonagon";
-            } else if (numCorners == 10) {
-              shape = "decagon";
-            } else if (numCorners == 11) {
-              shape = "hendecagon";
-            } else if (numCorners == 12) {
-              shape = "dodecagon";
-            } else {
-              shape = "circle";
+        function setSize(w, h) {
+            W = w; H = h;
+            $('canvasOutput').width = W; $('canvasOutput').height = H;
+            grab.width = W; grab.height = H;
+            if (frame) frame.delete();
+            frame = new cv.Mat(H, W, cv.CV_8UC4);
+        }
+        function resetStats() { Object.assign(stats, { frames: 0, framesWithShape: 0, labels: {} }); }
+        function stop() {
+            generation++;
+            video.pause();
+            if (video.srcObject) { video.srcObject.getTracks().forEach(t => t.stop()); video.srcObject = null; }
+            kind = null;
+            $('btnSample').textContent = 'Play sample'; $('btnCam').textContent = 'Start camera';
+        }
+        async function startSample() {
+            stop();
+            const g = generation;
+            kind = 'sample'; $('btnSample').textContent = 'Stop';
+            // the settings that suit the sample clip
+            $('mode').value = SAMPLE.mode; $('minArea').value = SAMPLE.minArea; $('maxArea').value = SAMPLE.maxArea;
+            resetStats();
+            if (!video.src.endsWith(SAMPLE.url) || video.readyState < 2) {
+                video.loop = true; video.src = SAMPLE.url;
+                await new Promise((ok, fail) => { video.onloadeddata = ok; video.onerror = () => fail(new Error('cannot load ' + SAMPLE.url)); });
             }
-
-            // Calculate the center of the contour
-            let moments = cv.moments(contours.get(i));
-            let centerX = moments.m10 / moments.m00;
-            let centerY = moments.m01 / moments.m00;
-
-            // Draw the shape name, number of corners, and area at the center of the contour
-            let text = shape + " (" + numCorners + ")";
-            let fontFace = cv.FONT_HERSHEY_SIMPLEX;
-            let fontScale = 0.5;
-            let thickness = 1;
-            let textOrg = new cv.Point(centerX - 50, centerY);
-            cv.putText(src, text, textOrg, fontFace, fontScale, new cv.Scalar(255, 0, 0, 255), thickness);
-          }
+            if (g !== generation) return;                           // stopped while loading
+            setSize(video.videoWidth, video.videoHeight);
+            lastTime = -1; video.currentTime = 0;
+            await video.play().catch(() => {});
+            nextFrame(() => loop(g));
+        }
+        async function startCamera() {
+            stop();
+            const g = generation;
+            kind = 'camera'; $('btnCam').textContent = 'Stop camera';
+            $('mode').value = 'dark';
+            resetStats();
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+            } catch (e) { if (g === generation) stop(); $('info').textContent = 'Camera not available: ' + e.message; return; }
+            if (g !== generation) { stream.getTracks().forEach(t => t.stop()); return; }   // stopped while asking
+            video.removeAttribute('src'); video.loop = false; video.srcObject = stream;
+            await video.play();
+            const s = Math.min(1, 640 / video.videoWidth);        // process at most 640 px wide
+            setSize(Math.round(video.videoWidth * s), Math.round(video.videoHeight * s));
+            nextFrame(() => loop(g));
+        }
+        // copies the current video picture into `frame`; false when there is no new picture yet
+        function grabFrame() {
+            if (kind === 'sample') { if (video.currentTime === lastTime) return false; lastTime = video.currentTime; }
+            grabCtx.drawImage(video, 0, 0, W, H);
+            frame.data.set(grabCtx.getImageData(0, 0, W, H).data);
+            return true;
+        }
+        // one frame; separate from loop() so it can also be driven by hand (e.g. from the console)
+        function step() {
+            if (!kind || !grabFrame()) return false;
+            process(frame);
+            return true;
+        }
+        // requestAnimationFrame, with a timer as fallback: rAF does not fire at all in hidden or background tabs
+        function nextFrame(cb) {
+            let done = false;
+            const run = () => { if (!done) { done = true; cb(); } };
+            requestAnimationFrame(run); setTimeout(run, 40);
+        }
+        function loop(g) {
+            if (g !== generation || !kind) return;          // stopped, or a newer source was started
+            step();
+            nextFrame(() => loop(g));
         }
 
-        // Display the result on the canvas
-        cv.imshow(canvas, src);
+        // ---------- shape detection ----------
+        // Pipeline: binary mask -> morphological opening -> contours ->
+        // approxPolyDP (polygon with few vertices) -> name the shape by its number of corners.
+        //  - "dark": gray + Otsu threshold (paper -> white, ink -> black); RETR_CCOMP returns outer boundaries
+        //    and holes: a filled dark shape is a hole in the white paper.
+        //  - "blue": HSV colour range -> white where the pixel is blue; RETR_EXTERNAL gives one contour per piece.
+        // A round piece seen at an angle is an ellipse; approxPolyDP then gives 5-8 corners, so a contour that a
+        // fitted ellipse covers almost exactly is called a circle.
+        const NAMES = { 3: 'triangle', 5: 'pentagon', 6: 'hexagon', 7: 'heptagon', 8: 'octagon', 9: 'nonagon', 10: 'decagon', 11: 'hendecagon', 12: 'dodecagon' };
+        let gray, mask, hsv, hierarchy, kernel, lo = null, hi = null;    // work buffers, allocated once
+        function detectShapes(src, mode, minArea, maxArea) {
+            if (!gray) {
+                gray = new cv.Mat(); mask = new cv.Mat(); hsv = new cv.Mat(); hierarchy = new cv.Mat();
+                kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
+            }
+            if (mode === 'blue') {
+                cv.cvtColor(src, hsv, cv.COLOR_RGBA2RGB);
+                cv.cvtColor(hsv, hsv, cv.COLOR_RGB2HSV);
+                // OpenCV hue runs 0-180: blue is about 95-130; saturation and value exclude grey and black
+                if (!lo || lo.rows !== H || lo.cols !== W) {
+                    if (lo) { lo.delete(); hi.delete(); }
+                    lo = new cv.Mat(H, W, cv.CV_8UC3, [95, 120, 60, 0]); hi = new cv.Mat(H, W, cv.CV_8UC3, [130, 255, 255, 0]);
+                }
+                cv.inRange(hsv, lo, hi, mask);
+            } else {
+                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+                cv.threshold(gray, mask, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+            }
+            cv.morphologyEx(mask, mask, cv.MORPH_OPEN, kernel);      // remove speckles
+            const contours = new cv.MatVector();
+            cv.findContours(mask, contours, hierarchy, mode === 'blue' ? cv.RETR_EXTERNAL : cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE);
+            const found = [], centres = [];
+            for (let i = 0; i < contours.size(); i++) {
+                const contour = contours.get(i);                 // a new handle: delete it below
+                const area = cv.contourArea(contour);
+                const m = cv.moments(contour);
+                const cx = m.m10 / m.m00, cy = m.m01 / m.m00;
+                // an outlined shape gives two contours (outer edge of the line = hole in the paper, and the
+                // white inside): keep only the first one around each centre
+                const duplicate = centres.some(([x, y]) => Math.hypot(x - cx, y - cy) < 15);
+                if (area > minArea && area < maxArea && !duplicate) {
+                    centres.push([cx, cy]);
+                    cv.drawContours(src, contours, i, [52, 168, 83, 255], 2, cv.LINE_8, hierarchy, 0);
+                    const approx = new cv.Mat();
+                    cv.approxPolyDP(contour, approx, (mode === 'blue' ? 0.03 : 0.01) * cv.arcLength(contour, true), true);
+                    const n = approx.rows;
+                    let shape = NAMES[n] || 'circle';
+                    if (n === 4) {
+                        const r = cv.boundingRect(approx), aspect = r.width / r.height;
+                        shape = aspect >= 0.95 && aspect <= 1.05 ? 'square' : 'rectangle';
+                    } else if (n >= 5 && contour.rows >= 5) {
+                        const e = cv.fitEllipse(contour);
+                        const ellipseArea = Math.PI * e.size.width * e.size.height / 4;
+                        if (Math.abs(ellipseArea - area) / area < 0.06) shape = 'circle';
+                    }
+                    const label = `${shape} (${n})`;
+                    cv.putText(src, label, new cv.Point(cx - 4 * label.length, cy), cv.FONT_HERSHEY_SIMPLEX, 0.5, [234, 67, 53, 255], 2);
+                    found.push(shape);
+                    approx.delete();
+                }
+                contour.delete();
+            }
+            contours.delete();
+            return found;
+        }
 
-        // Free memory
-        gray.delete();
-        thresh.delete();
-        contours.delete();
-        hierarchy.delete();
+        function process(frame) {
+            const found = detectShapes(frame, $('mode').value, +$('minArea').value, +$('maxArea').value);
+            cv.imshow('canvasOutput', frame);
+            stats.frames++; if (found.length) stats.framesWithShape++;
+            for (const s of found) stats.labels[s] = (stats.labels[s] || 0) + 1;
+            $('info').textContent = `${found.length} shapes: ${found.join(', ')}` +
+                `\nframes with a shape: ${stats.framesWithShape} / ${stats.frames}`;
+            window.__debug = { frames: stats.frames, framesWithShape: stats.framesWithShape, count: found.length, shapes: found, labels: stats.labels, source: kind };
+        }
+        // Test hook: process frame i of the sample video exactly once (seek + detect), independent of playback speed.
+        window.__sampleFrame = async i => {
+            if (kind !== 'sample') await startSample();
+            video.pause();
+            await new Promise(ok => { video.onseeked = ok; video.currentTime = (i + 0.5) / SAMPLE.fps; });
+            step();
+            return window.__debug;
+        };
 
-        // Request the next frame
-        requestAnimationFrame(processVideo);
-      }
-
-      // Start capturing the webcam video
-      navigator.mediaDevices.getUserMedia({ video: true })
-        .then(function (stream) {
-          videoElement.srcObject = stream;
-          videoElement.play();
-          // Start processing the video frames
-          requestAnimationFrame(processVideo);
-        })
-        .catch(function (error) {
-          console.error('Error accessing the webcam: ', error);
-        });
-    }
-  </script>
+        window.Module = {
+            onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                setSize(W, H);
+                ['btnSample', 'btnCam'].forEach(id => $(id).disabled = false);
+            }
+        };
+        $('btnSample').onclick = () => kind === 'sample' ? stop() : startSample();
+        $('btnCam').onclick = () => kind === 'camera' ? stop() : startCamera();
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

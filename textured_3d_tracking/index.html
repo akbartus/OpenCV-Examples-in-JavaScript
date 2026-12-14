@@ -1,0 +1,819 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Textured 3D Object Tracking (ORB + PnP + Kalman) · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        #gl { pointer-events: none; }
+        .faces canvas { height: 90px; width: auto; }
+        .faces { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; max-width: 560px; }
+        .card ul, .card ol { margin: 6px 0; padding-left: 22px; }
+        .card li { margin: 4px 0; }
+        table.res { border-collapse: collapse; font-size: 14px; margin: 8px 0; }
+        table.res td, table.res th { border-bottom: 1px solid var(--outline-variant, #ddd); padding: 4px 10px; text-align: left; }
+        .legend span { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; }
+        .legend i { width: 16px; height: 3px; border-radius: 2px; display: inline-block; }
+        .credit { font-size: 13px; color: var(--on-surface-variant); max-width: 760px; }
+    </style>
+    <script type="importmap">
+        { "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        } }
+    </script>
+</head>
+
+<body>
+    <h1>Textured 3D object tracking (ORB + PnP + Kalman)</h1>
+    <p class="lead">Model-based tracking of a textured box, the approach of OpenCV's <code>real_time_pose_estimation</code>
+        tutorial: ORB features of the box's printed faces are registered on its 3D model, so every feature matched in a frame gives a
+        3D-2D correspondence and <code>solvePnPRansac</code> returns the 6-DoF pose. Between detections the points are followed
+        with optical flow, and a small Kalman filter smooths the pose.</p>
+    <span id="status">Loading OpenCV.js…</span>
+    <div class="toolbar">
+        <button id="btnVideo" disabled>Play sample video</button>
+        <button id="btnCam" class="outlined" disabled>Start camera</button>
+        <button id="btnStep" class="outlined" disabled>Step</button>
+        <label>Focal length <input id="focal" type="range" min="350" max="1200" step="5" value="650"> <span id="focalVal">650 px</span></label>
+        <label><input type="checkbox" id="kalman" checked> Kalman filter</label>
+        <label><input type="checkbox" id="showPts" checked> Points</label>
+        <label>3D object
+            <select id="objSel">
+                <option value="fox">Animated fox on the lid</option>
+                <option value="box">Translucent box</option>
+                <option value="none">None (wireframe only)</option>
+            </select>
+        </label>
+    </div>
+    <div class="toolbar">
+        <label title="Camera mode: print box_top.jpg and enter the measured width of the printed picture">Printed lid width (cm, camera)
+            <input id="printCm" type="number" value="25.8" min="5" max="100" step="0.1"></label>
+        <a href="../image_tracking/box_top.jpg" download="box_top.jpg">Download printable target (box_top.jpg)</a>
+    </div>
+    <div class="row">
+        <figure>
+            <div class="stage"><canvas id="view" width="640" height="480"></canvas><canvas id="gl"></canvas></div>
+            <figcaption class="legend">
+                <span><i style="background:#00e676"></i>box wireframe (box.ply)</span>
+                <span><i style="background:#ffd600"></i>tracked points</span>
+                <span><i style="background:#ff1744"></i>x</span><span><i style="background:#00b0ff"></i>y</span><span><i style="background:#d500f9"></i>up (−z)</span>
+                <span><i style="background:#bdbdbd"></i>raw pose (when filtered)</span>
+            </figcaption>
+        </figure>
+        <figure>
+            <div class="faces" id="faces"></div>
+            <figcaption>Registered model: the textured faces and the ORB keypoints found on them (all synthetic views).</figcaption>
+        </figure>
+    </div>
+    <pre id="info"></pre>
+
+    <div class="card">
+        <h3>How it works</h3>
+        <ol>
+            <li><b>Model registration (once).</b> The box model <code>box.ply</code> (18.9 × 25.8 × 7.5 cm) gets three
+                textures: the lid (<code>box_top.jpg</code>) and the two side faces seen in the reference photo
+                (<code>box_side_long.jpg</code>, <code>box_side_short.jpg</code>, rectified from <code>box_reference.jpg</code>).
+                Each texture pixel <i>(u, v)</i> maps to a 3D point on its face (20 px per cm). ORB keypoints are computed on each
+                texture and on squeezed copies of it (how the face looks when tilted away, "view synthesis"); each keypoint
+                keeps its 3D position.</li>
+            <li><b>DETECT.</b> ORB on the frame, k-nearest-neighbour matching against all model descriptors with Lowe's
+                ratio test (0.8), then <code>solvePnPRansac</code> on the 3D-2D matches (AP3P minimal solver, 8 px threshold)
+                and an iterative refinement on the inliers. (With EPnP inside RANSAC the detector sometimes accepted a
+                pose flipped through the lid plane; AP3P did not.) A pose is accepted only with enough inliers that lie on faces
+                turned towards the camera.</li>
+            <li><b>TRACK.</b> The inliers are followed with pyramidal Lucas-Kanade optical flow and a forward-backward
+                check; <code>solvePnP</code> (iterative, starting from the previous pose) gives the new pose, points that
+                reproject more than 3 px away are dropped. When fewer than half of the points survive, new Shi-Tomasi
+                corners are taken inside the visible faces and their 3D positions found by casting their viewing ray onto the
+                box (ray-plane intersection). Every 15 frames an ORB match re-anchors the point set on the textures, so
+                small errors of the cast points cannot accumulate. Too few points or a large reprojection error: back to DETECT.</li>
+            <li><b>Kalman filter.</b> <code>cv.KalmanFilter</code> is not in the stock opencv.js build, so the page has a small
+                one in JavaScript: a constant-velocity model of the 6 pose values (position in cm and three rotation angles),
+                12 states in all. Because the six values do not interact in this model, the 12-state filter splits exactly
+                into six 2-state filters [value, velocity]: <i>predict</i> moves each value by its velocity and grows the
+                uncertainty, <i>update</i> blends in the measured pose with the Kalman gain. When the tracker loses the box
+                the filter keeps predicting for up to 8 frames (dashed wireframe). The OpenCV tutorial uses 18 states
+                (also acceleration); the idea is the same. Untick "Kalman filter" to see the raw pose.</li>
+            <li><b>Display.</b> The wireframe is the model projected with the pose; three.js renders the 3D object with a
+                projection built from the same camera matrix <i>K</i> (OpenCV → OpenGL axes: diag(1, −1, −1)).</li>
+        </ol>
+        <p><b>Camera mode:</b> print <code>box_top.jpg</code> on A4 landscape at 100 % (about 25.8 × 18.9 cm; enter the
+            measured width if your print differs) and point the camera at it. Only the lid texture is used (a flat textured
+            target, as on the <a href="../image_tracking/planarImageTracking.html">planar image tracking</a> page); the
+            fox stands on it. Set the focal length to your camera (a typical webcam has about 60° horizontal FOV, f ≈ 555 px at 640 px width).</p>
+    </div>
+
+    <div class="card" id="compare">
+        <h3>Compare with RAPID (edge-based tracking)</h3>
+        <p>The <a href="../rapid_3d_tracking/index.html">RAPID / OLS / GOS page</a> tracks the same box in the same video using only
+            its <i>outline</i>: it projects the model, searches for image edges along short lines across the silhouette and
+            moves the pose onto them. It needs a starting pose and cannot find the box again by itself, and strong edges near
+            the outline pull it away. This page uses the printed <i>texture</i> instead: every frame can be detected from scratch,
+            and the inside of the faces gives hundreds of measurements, but it needs a well-textured object and sharp enough images
+            (motion blur weakens ORB and optical flow) and it does not use the silhouette at all.</p>
+        <p>Measured on the sample video (focal length 650 px, every frame 0-453 processed in order with
+            <code>window.__videoFrame(i)</code>; desktop Chrome):</p>
+        <table class="res">
+            <tr><th></th><th>Texture tracking (this page)</th><th>RAPID page (OLS, colour re-detect on)</th></tr>
+            <tr><td>Frames with a pose</td><td>454 / 454 (1 detection at frame 0, then tracking with 22 re-anchors)</td>
+                <td>439 / 454: lost at 127-132, 140, 166-171, 177, 209; re-detected 5 times</td></tr>
+            <tr><td>Frames 105-135 (dark end face, white chair)</td><td>31 / 31 tracked, 239-260 points, reprojection RMS ≤ 1.3 px</td>
+                <td>lost from 127; plain RAPID without re-detector loses the box at 135 for good</td></tr>
+            <tr><td>Corner error vs the RAPID page's hand-checked corners (11 frames)</td><td>mean 7.2 px (frame 135: 8.4 px)</td>
+                <td>mean 14.9 px (frame 135: 67.5 px)</td></tr>
+            <tr><td>Time per frame</td><td>tracking ~7 ms, detection ~70 ms</td><td>~2-3 ms</td></tr>
+        </table>
+        <p>Detection alone on every frame (the tutorial's loop without optical flow) finds the box in 363 of 454 frames and
+            only in 7 of the 31 frames 105-135: there the lid is steep and blurred and few ORB features match. Optical flow
+            carries the pose through, and the re-anchoring keeps it on the textures. Against corners fitted to the box's
+            silhouette edges (30 corners on 11 frames) the texture tracker is off by 6.1 px on average (median 5.6 px): the
+            printed faces do not reach the rounded physical edges, and the real box looks about 8.3 cm high next to its
+            25.8 × 18.9 cm lid, not 7.5 cm as in <code>box.ply</code>, so the bottom corners of the model sit a few pixels
+            inside the silhouette. An edge tracker fits exactly that silhouette, so the two approaches complement each other.</p>
+    </div>
+
+    <p class="credit">Sample video <code>box.mp4</code>, box model <code>box.ply</code> and reference photo
+        <code>box_reference.jpg</code>: OpenCV tutorial
+        <a href="https://github.com/opencv/opencv/tree/4.x/samples/cpp/tutorial_code/calib3d/real_time_pose_estimation/Data">real_time_pose_estimation</a>
+        (OpenCV, Apache-2.0); video re-encoded to H.264. Textures: <code>box_top.jpg</code> (lid) and
+        <code>box_side_long.jpg</code> / <code>box_side_short.jpg</code> (side faces) are perspective-rectified crops of
+        <code>box_reference.jpg</code> (same license). Fox model: PixelMannen (CC0), rigging and animation tomkranis (CC BY 4.0),
+        glTF conversion @AsoboStudio and @scurest (CC BY 4.0), via the Khronos glTF Sample Assets.</p>
+
+    <script>
+        /* =====================================================================================
+         * Model-based tracking of a textured object (OpenCV real_time_pose_estimation approach)
+         *
+         *  1. REGISTRATION: textured faces of the box model. A texture pixel (u, v) of a face is the 3D point
+         *     O + U*u/20 + V*v/20 (cm) on the model. ORB keypoints of each texture (and of squeezed copies of it)
+         *     are stored with their 3D points.
+         *  2. DETECT: ORB in the frame -> knnMatch (ratio test) -> 3D-2D pairs -> solvePnPRansac -> refine.
+         *  3. TRACK:  LK optical flow (forward-backward check) of the points -> solvePnP with the previous pose
+         *     as the starting guess -> drop outliers. Top up with Shi-Tomasi corners whose 3D point is found by
+         *     casting the viewing ray onto the box. Re-anchor on the textures every 15 frames; DETECT when lost.
+         *  4. KALMAN: a constant-velocity filter on (tx, ty, tz, three angles) smooths the displayed pose.
+         *  5. DISPLAY: wireframe of box.ply, axes, points (2D canvas) + a three.js object.
+         *
+         * Model frame (box.ply, cm): the lid (picture face) is z = 0, the box body is z = 0..7.5, so "up"
+         * out of the lid is -z. x = 0..18.9 (x = 0 is the "CAMPRODON" edge), y = 0..25.8.
+         * ===================================================================================== */
+        const $ = id => document.getElementById(id);
+        const W = 640, H = 480, CX = (W - 1) / 2, CY = (H - 1) / 2;
+        const MIN_INLIERS = 15, MIN_TRACKED = 15, MAX_TRACK = 260, MAX_RMS = 4, REANCHOR_EVERY = 15;
+
+        window.Module = { onRuntimeInitialized: init };
+
+        // ---------- the textured faces of the box ----------
+        // O = 3D point of texture pixel (0,0), U / V = 3D direction of the texture's +u / +v axis, w x h in cm.
+        // The outward normal is V x U (a picture seen from outside has u to the right and v down).
+        // views = synthetic views [x squeeze, y squeeze]: the face seen tilted away from the camera.
+        const BOX_FACES = [
+            { name: 'lid', url: '../image_tracking/box_top.jpg', O: [18.9, 0, 0], U: [0, 1, 0], V: [-1, 0, 0], w: 25.8, h: 18.9,
+              views: [[1, 1], [1, 0.6], [1, 0.45], [1, 0.33], [0.6, 1]] },
+            { name: 'long side', url: 'box_side_long.jpg', O: [0, 0, 0], U: [0, 1, 0], V: [0, 0, 1], w: 25.8, h: 7.5,
+              views: [[1, 1], [0.6, 1], [0.4, 1], [1, 0.7]] },
+            { name: 'short side', url: 'box_side_short.jpg', O: [0, 25.8, 0], U: [1, 0, 0], V: [0, 0, 1], w: 18.9, h: 7.5,
+              views: [[1, 1], [0.6, 1], [0.4, 1], [1, 0.7]] },
+        ];
+        // ---------- small vector helpers ----------
+        const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+        const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+        const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : NaN;
+
+        let orb, orbAnchor, orbModel, matcher, frameRgba, gray, prevGray, K, distCoeffs, rvec, tvec;
+        let model = null, boxModel = null, printModel = null, mesh = null;
+
+        // ---------- 1. registration ----------
+        function loadImage(url) { return new Promise((ok, fail) => { const im = new Image(); im.onload = () => ok(im); im.onerror = () => fail(new Error('cannot load ' + url)); im.src = url; }); }
+
+        async function buildModel(faces, scale, showFaces) {
+            const m = { faces: [], pts3d: [], faceOf: [], desc: new cv.Mat(), scale, flat: faces.length === 1 };
+            const descs = new cv.MatVector(), none = new cv.Mat();
+            for (const f of faces) {
+                const face = { ...f, O: mul(f.O, scale), w: f.w * scale, h: f.h * scale };
+                face.n = cross(face.V, face.U);                 // outward normal
+                m.faces.push(face);
+                const img = await loadImage(f.url);
+                const rgba = cv.imread(img), g = new cv.Mat();
+                cv.cvtColor(rgba, g, cv.COLOR_RGBA2GRAY);
+                const fi = m.faces.length - 1, kpDraw = [], cmU = face.w / g.cols, cmV = face.h / g.rows;   // cm per texture pixel
+                for (const [sx, sy] of f.views) {
+                    // a squeezed copy = the face seen tilted; pad it so ORB also finds keypoints near the face border
+                    const view = new cv.Mat(), pad = new cv.Mat(), P = 24;
+                    cv.resize(g, view, new cv.Size(Math.round(g.cols * sx), Math.round(g.rows * sy)), 0, 0, cv.INTER_AREA);
+                    cv.copyMakeBorder(view, pad, P, P, P, P, cv.BORDER_REPLICATE);
+                    const kps = new cv.KeyPointVector(), desc = new cv.Mat();
+                    orbModel.detectAndCompute(pad, none, kps, desc);
+                    const keep = [];
+                    for (let i = 0; i < kps.size(); i++) {
+                        const p = kps.get(i).pt, u = (p.x - P) / sx, v = (p.y - P) / sy;   // back to texture pixels
+                        if (u < 0 || v < 0 || u > g.cols - 1 || v > g.rows - 1) continue;    // keypoint in the padding
+                        keep.push(i);
+                        m.pts3d.push(add(face.O, add(mul(face.U, u * cmU), mul(face.V, v * cmV))));   // texture -> 3D
+                        m.faceOf.push(fi); kpDraw.push([u, v]);
+                    }
+                    if (keep.length) {
+                        const sel = new cv.Mat(keep.length, desc.cols, desc.type());
+                        keep.forEach((r, j) => sel.data.set(desc.data.subarray(r * desc.cols, (r + 1) * desc.cols), j * desc.cols));
+                        descs.push_back(sel); sel.delete();
+                    }
+                    kps.delete(); desc.delete(); view.delete(); pad.delete();
+                }
+                if (showFaces) {
+                    const c = document.createElement('canvas'); c.width = rgba.cols; c.height = rgba.rows;
+                    const ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0, c.width, c.height);
+                    ctx.fillStyle = '#ffd600';
+                    for (const [u, v] of kpDraw) ctx.fillRect(u - 1.5, v - 1.5, 3, 3);
+                    const fig = document.createElement('figure'); fig.appendChild(c);
+                    const cap = document.createElement('figcaption'); cap.textContent = `${f.name}: ${kpDraw.length} keypoints`;
+                    fig.appendChild(cap); $('faces').appendChild(fig);
+                }
+                rgba.delete(); g.delete();
+            }
+            cv.vconcat(descs, m.desc);
+            descs.delete(); none.delete();
+            return m;
+        }
+
+        // box.ply -> vertices and the 12 box edges (triangle edges whose two triangles are not coplanar)
+        function parsePly(text) {
+            const lines = text.split('\n'); let nv = 0, nf = 0, i = 0;
+            for (; i < lines.length; i++) {
+                const l = lines[i].trim();
+                if (l.startsWith('element vertex')) nv = +l.split(/\s+/)[2];
+                if (l.startsWith('element face')) nf = +l.split(/\s+/)[2];
+                if (l === 'end_header') { i++; break; }
+            }
+            const verts = [], tris = [];
+            for (let k = 0; k < nv; k++) verts.push(lines[i + k].trim().split(/\s+/).map(Number));
+            for (let k = 0; k < nf; k++) tris.push(lines[i + nv + k].trim().split(/\s+/).slice(1, 4).map(Number));
+            const normal = t => { const n = cross(sub(verts[t[1]], verts[t[0]]), sub(verts[t[2]], verts[t[0]])); return mul(n, 1 / Math.hypot(...n)); };
+            const edgeTris = new Map();
+            tris.forEach((t, ti) => [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]].forEach(([a, b]) => {
+                const key = Math.min(a, b) + '-' + Math.max(a, b);
+                if (!edgeTris.has(key)) edgeTris.set(key, []);
+                edgeTris.get(key).push(ti);
+            }));
+            const edges = [];
+            for (const [key, ts] of edgeTris) {
+                if (ts.length === 2 && Math.abs(dot(normal(tris[ts[0]]), normal(tris[ts[1]]))) > 0.999) continue;  // face diagonal
+                edges.push(key.split('-').map(Number));
+            }
+            return { verts, edges };
+        }
+
+        // ---------- camera ----------
+        let F = 650;
+        function setFocal(f) {
+            F = f;
+            if (K) K.delete();
+            K = cv.matFromArray(3, 3, cv.CV_64F, [F, 0, CX, 0, F, CY, 0, 0, 1]);
+            const fov = 2 * Math.atan(W / 2 / F) * 180 / Math.PI;
+            $('focalVal').textContent = `${F} px (FOV ${fov.toFixed(0)}°)`;
+            $('focal').value = F;
+            window.AR && window.AR.setIntrinsics(F, CX + 0.5, CY + 0.5, W, H);   // GL pixel centres are at +0.5
+            resetTracker();
+        }
+
+        // pose helpers: R (row-major 3x3) from rvec, pinhole projection, camera centre in model coordinates
+        const R33 = () => { const m = new cv.Mat(); cv.Rodrigues(rvec, m); const r = Array.from(m.data64F); m.delete(); return r; };
+        function project(R, t, P) {
+            const x = R[0] * P[0] + R[1] * P[1] + R[2] * P[2] + t[0], y = R[3] * P[0] + R[4] * P[1] + R[5] * P[2] + t[1],
+                z = R[6] * P[0] + R[7] * P[1] + R[8] * P[2] + t[2];
+            return [F * x / z + CX, F * y / z + CY, z];
+        }
+        const cameraCentre = (R, t) => [-(R[0] * t[0] + R[3] * t[1] + R[6] * t[2]), -(R[1] * t[0] + R[4] * t[1] + R[7] * t[2]), -(R[2] * t[0] + R[5] * t[1] + R[8] * t[2])];
+        // a face is visible when the camera is on its outer side (and does not see it almost edge-on)
+        function visibleFaces(R, t, minCos) {
+            const C = cameraCentre(R, t);
+            return model.faces.map(f => {
+                const mid = add(f.O, add(mul(f.U, f.w / 2), mul(f.V, f.h / 2))), d = sub(C, mid);
+                return dot(f.n, d) / Math.hypot(...d) > minCos;
+            });
+        }
+        // cast the viewing ray of pixel (u, v) onto the visible faces; returns the nearest 3D hit (or null)
+        function rayCast(R, t, u, v, vis) {
+            const C = cameraCentre(R, t), d = [(u - CX) / F, (v - CY) / F, 1];
+            const dir = [R[0] * d[0] + R[3] * d[1] + R[6] * d[2], R[1] * d[0] + R[4] * d[1] + R[7] * d[2], R[2] * d[0] + R[5] * d[1] + R[8] * d[2]];
+            let best = null;
+            model.faces.forEach((f, fi) => {
+                if (!vis[fi]) return;
+                const den = dot(f.n, dir); if (Math.abs(den) < 1e-9) return;
+                const s = dot(f.n, sub(f.O, C)) / den; if (s <= 0 || (best && s >= best.s)) return;
+                const P = add(C, mul(dir, s)), q = sub(P, f.O), a = dot(q, f.U), b = dot(q, f.V);
+                const m = 0.3 * model.scale;   // stay 3 mm inside the face (the box edges are rounded)
+                if (a > m && b > m && a < f.w - m && b < f.h - m) best = { s, P, face: fi };
+            });
+            return best;
+        }
+
+        // ---------- tracker state ----------
+        const T = { mode: 'DETECT', pts2d: [], pts3d: [], faceOf: [], seeded: 0, sinceAnchor: 0, rms: 0, how: '' };
+        function resetTracker() { T.mode = 'DETECT'; T.pts2d = []; T.pts3d = []; T.faceOf = []; kalman.reset(); }
+        function filterPoints(keep) {
+            const p2 = [], p3 = [], fo = [];
+            keep.forEach((k, i) => { if (k) { p2.push(T.pts2d[2 * i], T.pts2d[2 * i + 1]); p3.push(T.pts3d[i]); fo.push(T.faceOf[i]); } });
+            T.pts2d = p2; T.pts3d = p3; T.faceOf = fo;
+        }
+        // solvePnP (iterative) on the current point set, drop points that reproject > 3 px away, solve again.
+        // Returns the reprojection RMS of the remaining points.
+        function solvePose(useGuess) {
+            let rms = Infinity;
+            for (let pass = 0; pass < 2; pass++) {
+                const n = T.pts3d.length;
+                if (n < 6) return Infinity;
+                const obj = cv.matFromArray(n, 1, cv.CV_64FC3, T.pts3d.flat()), img = cv.matFromArray(n, 1, cv.CV_64FC2, T.pts2d);
+                cv.solvePnP(obj, img, K, distCoeffs, rvec, tvec, useGuess, cv.SOLVEPNP_ITERATIVE);
+                obj.delete(); img.delete();
+                const R = R33(), t = Array.from(tvec.data64F), err = [];
+                for (let i = 0; i < n; i++) { const p = project(R, t, T.pts3d[i]); err.push(Math.hypot(p[0] - T.pts2d[2 * i], p[1] - T.pts2d[2 * i + 1])); }
+                const keep = err.map(e => e < 3);
+                rms = Math.sqrt(mean(err.filter((e, i) => keep[i]).map(e => e * e)));
+                filterPoints(keep);
+                if (keep.every(Boolean)) break;
+                useGuess = true;
+            }
+            return rms;
+        }
+
+        // ---------- 2. detection: ORB matches -> solvePnPRansac ----------
+        // Returns the inlier set { pts2d, pts3d, faceOf } or null. With guess = true RANSAC starts from the current pose.
+        // Brute-force matching is the expensive part (1500 x 3982 descriptors: about 55 ms in WebAssembly). With a pose
+        // (re-anchor) only the visible faces are matched, and ORB only looks inside the box's projected outline.
+        const subsets = new Map();
+        function visibleSubset(vis) {
+            const key = model.faces.map((f, i) => vis[i] ? 1 : 0).join('') + '|' + model.desc.rows;
+            if (!subsets.has(key)) {
+                const rows = []; model.faceOf.forEach((f, i) => { if (vis[f]) rows.push(i); });
+                const d = new cv.Mat(rows.length, model.desc.cols, model.desc.type()), c = model.desc.cols;
+                rows.forEach((r, j) => d.data.set(model.desc.data.subarray(r * c, (r + 1) * c), j * c));
+                subsets.set(key, { desc: d, rows });
+            }
+            return subsets.get(key);
+        }
+        function outlineMask(R, t, vis) {
+            let x0 = W, y0 = H, x1 = 0, y1 = 0;
+            model.faces.forEach((f, fi) => {
+                if (!vis[fi]) return;
+                for (const [a, b] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+                    const p = project(R, t, add(f.O, add(mul(f.U, a * f.w), mul(f.V, b * f.h))));
+                    x0 = Math.min(x0, p[0]); y0 = Math.min(y0, p[1]); x1 = Math.max(x1, p[0]); y1 = Math.max(y1, p[1]);
+                }
+            });
+            const M = 30, mask = cv.Mat.zeros(H, W, cv.CV_8U);
+            x0 = Math.max(0, x0 - M); y0 = Math.max(0, y0 - M); x1 = Math.min(W - 1, x1 + M); y1 = Math.min(H - 1, y1 + M);
+            if (x1 > x0 && y1 > y0) cv.rectangle(mask, new cv.Point(x0, y0), new cv.Point(x1, y1), new cv.Scalar(255), -1);
+            return mask;
+        }
+        function matchAndRansac(guess) {
+            const kps = new cv.KeyPointVector(), desc = new cv.Mat();
+            let none, train = model.desc, rows = null;
+            if (guess) {
+                const R = R33(), t = Array.from(tvec.data64F), vis = visibleFaces(R, t, 0.05);
+                const sub = visibleSubset(vis); train = sub.desc; rows = sub.rows;
+                none = outlineMask(R, t, vis);
+                orbAnchor.detectAndCompute(gray, none, kps, desc);
+            } else { none = new cv.Mat(); orb.detectAndCompute(gray, none, kps, desc); }
+            const obj = [], img = [], fo = [];
+            if (desc.rows > 0 && train.rows > 1) {
+                const matches = new cv.DMatchVectorVector();
+                matcher.knnMatch(desc, train, matches, 2);
+                for (let i = 0; i < matches.size(); i++) {
+                    const m = matches.get(i);
+                    if (m.size() === 2) {
+                        const a = m.get(0), b = m.get(1);
+                        if (a.distance < 0.8 * b.distance) {             // Lowe's ratio test
+                            const q = kps.get(a.queryIdx).pt, ti = rows ? rows[a.trainIdx] : a.trainIdx;
+                            obj.push(model.pts3d[ti]); fo.push(model.faceOf[ti]); img.push(q.x, q.y);
+                        }
+                    }
+                    m.delete();
+                }
+                matches.delete();
+            }
+            kps.delete(); desc.delete(); none.delete();
+            T.matches = obj.length;
+            if (obj.length < MIN_INLIERS) return null;
+            const n = obj.length, O = cv.matFromArray(n, 1, cv.CV_64FC3, obj.flat()), I = cv.matFromArray(n, 1, cv.CV_64FC2, img), inl = new cv.Mat();
+            const r0 = rvec.clone(), t0 = tvec.clone();
+            const ok = cv.solvePnPRansac(O, I, K, distCoeffs, rvec, tvec, guess, 300, 8, 0.99, inl, guess ? cv.SOLVEPNP_ITERATIVE : cv.SOLVEPNP_AP3P);
+            const idx = ok ? Array.from(inl.data32S) : [];
+            O.delete(); I.delete(); inl.delete();
+            const res = { pts2d: [], pts3d: [], faceOf: [] };
+            if (idx.length >= MIN_INLIERS && tvec.data64F[2] > 0) {
+                // plausibility: (almost) all inliers must lie on faces that the camera can see from this pose
+                const vis = visibleFaces(R33(), Array.from(tvec.data64F), 0);
+                if (idx.filter(i => vis[fo[i]]).length >= 0.9 * idx.length)
+                    for (const i of idx) { res.pts2d.push(img[2 * i], img[2 * i + 1]); res.pts3d.push(obj[i]); res.faceOf.push(fo[i]); }
+            }
+            if (!res.pts3d.length) { r0.copyTo(rvec); t0.copyTo(tvec); }      // failed: keep the old pose
+            r0.delete(); t0.delete();
+            return res.pts3d.length ? res : null;
+        }
+
+        function detect() {
+            stats.detects++;
+            const r = matchAndRansac(false);
+            if (!r) return false;
+            T.pts2d = r.pts2d; T.pts3d = r.pts3d; T.faceOf = r.faceOf;
+            T.rms = solvePose(true);                       // refine on the inliers (iterative, from the EPnP pose)
+            if (T.pts3d.length < MIN_INLIERS || T.rms > MAX_RMS || tvec.data64F[2] <= 0) return false;
+            T.sinceAnchor = 0; T.how = 'DETECT';
+            topUp();
+            return true;
+        }
+
+        // ---------- 3. tracking ----------
+        let p0, p1, pBack, st, stBack, lkErr, lkWin, lkCrit;
+        function track() {
+            const n = T.pts3d.length;
+            p0.delete(); p0 = cv.matFromArray(n, 1, cv.CV_32FC2, T.pts2d);
+            cv.calcOpticalFlowPyrLK(prevGray, gray, p0, p1, st, lkErr, lkWin, 3, lkCrit);
+            // forward-backward check: a reliable point, tracked back to the previous frame, comes home
+            cv.calcOpticalFlowPyrLK(gray, prevGray, p1, pBack, stBack, lkErr, lkWin, 3, lkCrit);
+            const keep = [];
+            for (let i = 0; i < n; i++) {
+                const x = p1.data32F[2 * i], y = p1.data32F[2 * i + 1];
+                const fb = Math.hypot(pBack.data32F[2 * i] - T.pts2d[2 * i], pBack.data32F[2 * i + 1] - T.pts2d[2 * i + 1]);
+                keep.push(st.data[i] === 1 && stBack.data[i] === 1 && fb < 1 && x >= 0 && y >= 0 && x < W && y < H);
+                T.pts2d[2 * i] = x; T.pts2d[2 * i + 1] = y;
+            }
+            filterPoints(keep);
+            if (T.pts3d.length < MIN_TRACKED) return false;
+            T.rms = solvePose(true);                        // the previous pose is the starting guess
+            if (T.pts3d.length < MIN_TRACKED || T.rms > MAX_RMS || tvec.data64F[2] <= 0) return false;
+            T.how = 'TRACK';
+            // drop points on faces that turned away from the camera
+            const vis = visibleFaces(R33(), Array.from(tvec.data64F), 0.05);
+            filterPoints(T.faceOf.map(f => vis[f]));
+            // re-anchor on the textures now and then (ray-cast points carry small errors that would add up)
+            if (++T.sinceAnchor >= REANCHOR_EVERY) {
+                const r0 = rvec.clone(), t0 = tvec.clone(), r = matchAndRansac(true);
+                if (r && r.pts3d.length >= 2 * MIN_INLIERS) {
+                    T.pts2d = r.pts2d; T.pts3d = r.pts3d; T.faceOf = r.faceOf; T.rms = solvePose(true);
+                    stats.reanchors++; T.sinceAnchor = 0; T.how = 'TRACK + re-anchor'; topUp();
+                } else { r0.copyTo(rvec); t0.copyTo(tvec); T.sinceAnchor = REANCHOR_EVERY - 5; }   // try again in 5 frames
+                r0.delete(); t0.delete();
+            }
+            if (T.pts3d.length < MIN_TRACKED) return false;
+            if (T.pts3d.length < T.seeded / 2) topUp();
+            return true;
+        }
+
+        // new Shi-Tomasi corners inside the visible faces; their 3D point = where the viewing ray hits the box
+        function topUp() {
+            const R = R33(), t = Array.from(tvec.data64F), vis = visibleFaces(R, t, 0.15);
+            const mask = cv.Mat.zeros(H, W, cv.CV_8U), kernel = cv.Mat.ones(7, 7, cv.CV_8U);
+            model.faces.forEach((f, fi) => {
+                if (!vis[fi]) return;
+                const quad = [f.O, add(f.O, mul(f.U, f.w)), add(add(f.O, mul(f.U, f.w)), mul(f.V, f.h)), add(f.O, mul(f.V, f.h))].map(P => project(R, t, P));
+                const faceMask = cv.Mat.zeros(H, W, cv.CV_8U);
+                const q = cv.matFromArray(4, 1, cv.CV_32SC2, quad.flatMap(p => [Math.round(p[0]), Math.round(p[1])]));
+                cv.fillConvexPoly(faceMask, q, new cv.Scalar(255));
+                cv.erode(faceMask, faceMask, kernel);          // keep away from the box edges (background, rounded edges)
+                cv.bitwise_or(mask, faceMask, mask);
+                q.delete(); faceMask.delete();
+            });
+            // no new corners right next to points we already track
+            for (let i = 0; i < T.pts2d.length; i += 2) cv.circle(mask, new cv.Point(T.pts2d[i], T.pts2d[i + 1]), 6, new cv.Scalar(0), -1);
+            const corners = new cv.Mat(), want = MAX_TRACK - T.pts3d.length;
+            if (want > 10) cv.goodFeaturesToTrack(gray, corners, want, 0.01, 7, mask, 3);
+            for (let i = 0; i < corners.rows; i++) {
+                const u = corners.data32F[2 * i], v = corners.data32F[2 * i + 1], hit = rayCast(R, t, u, v, vis);
+                if (hit) { T.pts2d.push(u, v); T.pts3d.push(hit.P); T.faceOf.push(hit.face); }
+            }
+            T.seeded = T.pts3d.length;
+            [mask, kernel, corners].forEach(m => m.delete());
+        }
+
+        // ---------- 4. Kalman filter (constant velocity) ----------
+        // State per pose value: [value, velocity], covariance P (2x2, row-major).
+        //   predict: value += velocity (1 frame);  P = F P F' + Q   with F = [[1,1],[0,1]]
+        //   update:  gain k = P h' / (h P h' + r), h = [1, 0];  state += k (measurement - value);  P = (I - k h) P
+        // The 12-state filter of the 6 pose values has block-diagonal matrices, so it is exactly six of these.
+        class Kalman1D {
+            constructor(q, r) { this.q = q; this.r = r; this.x = null; }
+            predict() {
+                if (!this.x) return;
+                const [p, v] = this.x, P = this.P, q = this.q;
+                this.x = [p + v, v];
+                // F P F' plus white-acceleration process noise Q = q [[1/4, 1/2], [1/2, 1]]
+                const a = P[0] + P[1] + P[2] + P[3], b = P[1] + P[3], c = P[2] + P[3], d = P[3];
+                this.P = [a + q / 4, b + q / 2, c + q / 2, d + q];
+            }
+            update(z) {
+                if (!this.x) { this.x = [z, 0]; this.P = [this.r, 0, 0, 10 * this.r]; return; }
+                const P = this.P, s = P[0] + this.r, k0 = P[0] / s, k1 = P[2] / s, y = z - this.x[0];
+                this.x = [this.x[0] + k0 * y, this.x[1] + k1 * y];
+                this.P = [(1 - k0) * P[0], (1 - k0) * P[1], P[2] - k1 * P[0], P[3] - k1 * P[1]];
+            }
+        }
+        // Rotation as three angles of R = Rx(a) Ry(b) Rz(c). This order is singular only when the model's z axis
+        // (the lid normal) lies along the image x axis, which does not happen while the textures are visible.
+        function rotToAngles(R) { return [Math.atan2(-R[5], R[8]), Math.asin(Math.max(-1, Math.min(1, R[2]))), Math.atan2(-R[1], R[0])]; }
+        function anglesToRot([a, b, c]) {
+            const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b), cc = Math.cos(c), sc = Math.sin(c);
+            return [cb * cc, -cb * sc, sb,
+                sa * sb * cc + ca * sc, -sa * sb * sc + ca * cc, -sa * cb,
+                -ca * sb * cc + sa * sc, ca * sb * sc + sa * cc, ca * cb];
+        }
+        const DEG = Math.PI / 180;
+        const kalman = {
+            // measurement noise (std): 1 cm, 1.5°; process noise = random acceleration per frame (std): 0.1 cm, 0.3°.
+            // A larger measurement / process ratio smooths more but lags behind fast motion. These values were tuned
+            // on the sample video: corner jitter (frame-to-frame acceleration of the projected box) drops by ~45 %
+            // while the corner error against the measured box corners does not grow.
+            f: [], missed: 0,
+            reset() {
+                this.f = [0, 1, 2].map(() => new Kalman1D(0.1 ** 2, 1 ** 2)).concat([0, 1, 2].map(() => new Kalman1D((0.3 * DEG) ** 2, (1.5 * DEG) ** 2)));
+                this.missed = 0;
+            },
+            step(R, t) {                                     // R, t = measured pose, or null when there is none
+                this.f.forEach(k => k.predict());
+                if (R) {
+                    const m = t.concat(rotToAngles(R));
+                    this.f.forEach((k, i) => {
+                        if (i >= 3 && k.x) m[i] += 2 * Math.PI * Math.round((k.x[0] - m[i]) / (2 * Math.PI)); // unwrap angles
+                        k.update(m[i]);
+                    });
+                    this.missed = 0;
+                } else this.missed++;
+                if (!this.f[0].x || this.missed > 8) { if (this.missed > 8) this.reset(); return null; }
+                const s = this.f.map(k => k.x[0]);
+                return { R: anglesToRot(s.slice(3)), t: s.slice(0, 3), predicted: this.missed > 0 };
+            },
+        };
+
+        // ---------- 5. drawing ----------
+        function drawWire(ctx, R, t, color, width, dashed) {
+            ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = width; if (dashed) ctx.setLineDash([6, 5]);
+            const p = mesh.verts.map(v => project(R, t, mul(v, model.scale)));
+            ctx.beginPath();
+            for (const [a, b] of mesh.edges) {
+                if (p[a][2] <= 0 || p[b][2] <= 0) continue;
+                if (model.flat && (mesh.verts[a][2] !== 0 || mesh.verts[b][2] !== 0)) continue;   // printed lid: outline only
+                ctx.moveTo(p[a][0], p[a][1]); ctx.lineTo(p[b][0], p[b][1]);
+            }
+            ctx.stroke(); ctx.restore();
+        }
+        function drawAxes(ctx, R, t, len) {
+            const o = project(R, t, [0, 0, 0]);
+            [[[len, 0, 0], '#ff1744'], [[0, len, 0], '#00b0ff'], [[0, 0, -len], '#d500f9']].forEach(([P, c]) => {
+                const q = project(R, t, P);
+                ctx.strokeStyle = c; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(o[0], o[1]); ctx.lineTo(q[0], q[1]); ctx.stroke();
+            });
+        }
+
+        // ---------- sources ----------
+        const VIDEO_URL = '../assets/video/box.mp4', VIDEO_FPS = 30000 / 1001, VIDEO_FRAMES = 454;
+        const grabCanvas = document.createElement('canvas'); grabCanvas.width = W; grabCanvas.height = H;
+        const grabCtx = grabCanvas.getContext('2d', { willReadFrequently: true });
+        let video = null, camStream = null, camVideo = null, source = null, frameIndex = -1, running = false, imageData = null, playSession = 0;
+
+        async function openVideo() {
+            if (video) return;
+            video = document.createElement('video');
+            video.muted = true; video.playsInline = true; video.preload = 'auto'; video.src = VIDEO_URL;
+            await new Promise((ok, fail) => { video.onloadeddata = ok; video.onerror = () => fail(new Error('cannot load ' + VIDEO_URL)); });
+        }
+        function grab(el, sw, sh) {                       // draw the frame (cover-fit) into 640x480 and copy it into frameRgba
+            const s = Math.max(W / sw, H / sh);
+            grabCtx.drawImage(el, (W - sw * s) / 2, (H - sh * s) / 2, sw * s, sh * s);
+            imageData = grabCtx.getImageData(0, 0, W, H);
+            frameRgba.data.set(imageData.data);
+        }
+        function useModel(m) { if (model !== m) { model = m; subsets.forEach(v => v.desc.delete()); subsets.clear(); resetTracker(); window.AR && window.AR.setScale(m.scale, m.flat); } }
+
+        // play the clip and process every presented frame (requestVideoFrameCallback where the browser has it)
+        async function startVideo() {
+            await openVideo(); useModel(boxModel);
+            if (source === 'camera') setFocal(650);
+            source = 'video'; running = true; resetTracker(); frameIndex = -1;
+            video.currentTime = 0;
+            // requestVideoFrameCallback fires once per presented video frame; a timer is the fallback (older browsers,
+            // hidden tabs). Both call onFrame, which only processes a frame index once.
+            const session = ++playSession;
+            const onFrame = (now, meta) => {
+                if (!running || source !== 'video' || session !== playSession) return;
+                const i = Math.min(VIDEO_FRAMES - 1, Math.floor((meta ? meta.mediaTime : video.currentTime) * VIDEO_FPS + 0.01));
+                if (i !== frameIndex) {
+                    if (i < frameIndex) resetTracker();      // the clip started again
+                    frameIndex = i; grab(video, video.videoWidth, video.videoHeight); processFrame();
+                }
+                if (video.ended) { video.currentTime = 0; video.play(); }
+            };
+            const rvfc = (now, meta) => { onFrame(now, meta); if (running && session === playSession) video.requestVideoFrameCallback(rvfc); };
+            const timer = () => { onFrame(0, null); if (running && session === playSession) setTimeout(timer, 30); };
+            await video.play().catch(() => { });
+            if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(rvfc);
+            timer();
+            return true;
+        }
+        function stopAll() {
+            running = false;
+            if (video) video.pause();
+            if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
+            $('btnVideo').textContent = 'Play sample video'; $('btnCam').textContent = 'Start camera';
+        }
+        async function startCamera() {
+            try {
+                camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: W }, height: { ideal: H } }, audio: false });
+            } catch (e) { $('info').textContent = 'Camera not available: ' + e.message; return false; }
+            camVideo = document.createElement('video'); camVideo.playsInline = true; camVideo.muted = true; camVideo.srcObject = camStream;
+            await camVideo.play();
+            // the printed lid only: a flat textured target, scaled to the printed size
+            if (printModel) printModel.desc.delete();
+            printModel = await buildModel([BOX_FACES[0]], Math.max(5, +$('printCm').value) / 25.8, false);
+            model = null; useModel(printModel);
+            if (F === 650) setFocal(555);
+            source = 'camera'; running = true; resetTracker();
+            const loop = () => { if (!running || source !== 'camera') return; grab(camVideo, camVideo.videoWidth, camVideo.videoHeight); processFrame(); requestAnimationFrame(loop); };
+            requestAnimationFrame(loop);
+            return true;
+        }
+        // Test hook: seek frame i of the sample video and process it (a jump other than +1 frame restarts the tracker)
+        window.__videoFrame = async i => {
+            await openVideo(); useModel(boxModel);
+            if (source === 'camera') { stopAll(); setFocal(650); }
+            running = false; video.pause(); source = 'video';
+            if (i !== frameIndex + 1) resetTracker();
+            await new Promise((ok, fail) => {
+                const to = setTimeout(() => fail(new Error('seek timeout at frame ' + i)), 5000);
+                video.onseeked = () => { clearTimeout(to); ok(); };
+                video.currentTime = (i + 0.5) / VIDEO_FPS;
+            });
+            frameIndex = i;
+            grab(video, video.videoWidth, video.videoHeight);
+            return processFrame();
+        };
+
+        // ---------- one frame ----------
+        const stats = { frames: 0, posed: 0, detects: 0, reanchors: 0, log: [] };
+        function processFrame() {
+            const t0 = performance.now();
+            cv.cvtColor(frameRgba, gray, cv.COLOR_RGBA2GRAY);
+            let ok = T.mode === 'TRACK' && prevGray.rows ? track() : false;
+            if (!ok) ok = detect();
+            T.mode = ok ? 'TRACK' : 'DETECT';
+            if (!ok) { T.pts2d = []; T.pts3d = []; T.faceOf = []; }
+            const ms = performance.now() - t0;
+            gray.copyTo(prevGray);
+
+            const raw = ok ? { R: R33(), t: Array.from(tvec.data64F) } : null;
+            const filt = kalman.step(raw && raw.R, raw && raw.t);
+            const shown = $('kalman').checked ? filt : raw;
+
+            // draw: frame, raw wireframe (grey, when the filtered pose is shown), shown wireframe, axes, points
+            const ctx = $('view').getContext('2d');
+            ctx.putImageData(imageData, 0, 0);
+            if (shown) {
+                if ($('kalman').checked && raw) drawWire(ctx, raw.R, raw.t, 'rgba(220,220,220,0.9)', 1);
+                drawWire(ctx, shown.R, shown.t, '#00e676', 2, shown.predicted);
+                drawAxes(ctx, shown.R, shown.t, 6 * model.scale);
+            }
+            if (ok && $('showPts').checked) {
+                ctx.fillStyle = '#ffd600';
+                for (let i = 0; i < T.pts2d.length; i += 2) ctx.fillRect(T.pts2d[i] - 1.5, T.pts2d[i + 1] - 1.5, 3, 3);
+            }
+            if (window.AR) { if (shown) window.AR.setPose(shown.R, shown.t); else window.AR.hide(); }
+
+            stats.frames++; if (ok) stats.posed++;
+            const mode = ok ? T.how : (filt ? 'LOST (Kalman prediction)' : 'LOST');
+            const rec = { frame: source === 'video' ? frameIndex : stats.frames, mode, points: T.pts3d.length, matches: T.matches,
+                rms: ok ? +T.rms.toFixed(2) : null, ms: +ms.toFixed(1), raw, filt: filt && { R: filt.R, t: filt.t } };
+            if (source === 'video') stats.log[frameIndex] = rec;
+            $('info').textContent = (source === 'video' ? `frame ${frameIndex}   ` : '') + `mode ${mode}   ${ms.toFixed(1)} ms` +
+                (ok ? `\npoints ${T.pts3d.length}   reprojection RMS ${T.rms.toFixed(2)} px   distance ${raw.t[2].toFixed(1)} cm` : '\nsearching for the box…') +
+                `\nframes ${stats.frames}, with pose ${stats.posed}, detections run ${stats.detects}, re-anchors ${stats.reanchors}`;
+            window.__debug = { frame: rec.frame, mode, points: rec.points, rms: rec.rms, ms: rec.ms, frames: stats.frames,
+                posed: stats.posed, detects: stats.detects, reanchors: stats.reanchors };
+            return rec;
+        }
+        window.__stats = stats;
+        window.__resetStats = () => { stats.frames = stats.posed = stats.detects = stats.reanchors = 0; stats.log = []; };
+
+        async function init() {
+            $('status').textContent = 'Building the box model…';
+            orb = new cv.ORB(1500);                      // features per camera frame
+            orbAnchor = new cv.ORB(500);                 // re-anchoring: features inside the box outline only
+            orbModel = new cv.ORB(400);                  // features per texture view
+            matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
+            frameRgba = new cv.Mat(H, W, cv.CV_8UC4); gray = new cv.Mat(); prevGray = new cv.Mat();
+            distCoeffs = new cv.Mat();                   // no lens distortion
+            rvec = new cv.Mat(3, 1, cv.CV_64F); tvec = new cv.Mat(3, 1, cv.CV_64F);
+            p0 = new cv.Mat(); p1 = new cv.Mat(); pBack = new cv.Mat(); st = new cv.Mat(); stBack = new cv.Mat(); lkErr = new cv.Mat();
+            lkWin = new cv.Size(21, 21); lkCrit = new cv.TermCriteria(cv.TermCriteria_EPS | cv.TermCriteria_COUNT, 20, 0.03);
+            kalman.reset();
+            mesh = parsePly(await (await fetch('../assets/video/box.ply')).text());
+            boxModel = await buildModel(BOX_FACES, 1, true);
+            model = boxModel;
+            setFocal(650);
+            $('focal').oninput = () => setFocal(+$('focal').value);
+            $('objSel').onchange = () => window.AR && window.AR.setObject($('objSel').value);
+            window.addEventListener('ar-ready', () => { window.AR.setIntrinsics(F, CX + 0.5, CY + 0.5, W, H); window.AR.setScale(model.scale, model.flat); window.AR.setObject($('objSel').value); });
+            if (window.AR) window.dispatchEvent(new Event('ar-ready'));
+            $('btnVideo').onclick = async () => { const on = running && source === 'video'; stopAll(); if (!on && await startVideo()) $('btnVideo').textContent = 'Stop'; };
+            $('btnCam').onclick = async () => { const on = running && source === 'camera'; stopAll(); if (!on && await startCamera()) $('btnCam').textContent = 'Stop camera'; };
+            $('btnStep').onclick = () => { stopAll(); window.__videoFrame((frameIndex + 1) % VIDEO_FRAMES); };
+            $('btnVideo').disabled = $('btnCam').disabled = $('btnStep').disabled = false;
+            $('status').textContent = `OpenCV.js is ready · model: ${boxModel.pts3d.length} keypoints on ${boxModel.faces.length} faces`;
+            await window.__videoFrame(0);                  // show the first frame
+        }
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+
+    <script type="module">
+        // three.js overlay: camera with OpenCV's intrinsics, object placed with the OpenCV pose [R|t] (model units: cm).
+        // OpenCV camera axes (x right, y down, z forward) -> three.js (x right, y up, z backward): M = diag(1,-1,-1) [R|t].
+        import * as THREE from 'three';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+        const canvas = document.getElementById('gl');
+        const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+        renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+        renderer.shadowMap.enabled = true;
+        const scene = new THREE.Scene();
+        scene.add(new THREE.HemisphereLight(0xffffff, 0x556070, 2.2));
+        const camera = new THREE.PerspectiveCamera();
+        camera.matrixAutoUpdate = false;
+        const anchor = new THREE.Group();            // = the box model frame (cm); the lid is z = 0, "up" is -z
+        anchor.matrixAutoUpdate = false; anchor.visible = false;
+        scene.add(anchor);
+        const sun = new THREE.DirectionalLight(0xffffff, 2.0);
+        sun.castShadow = true; sun.shadow.mapSize.set(1024, 1024);
+        anchor.add(sun); anchor.add(sun.target);
+        const content = new THREE.Group();
+        anchor.add(content);
+        const cvToGl = new THREE.Matrix4().makeScale(1, -1, -1);
+        let fox = null, mixer = null, kind = 'fox', scale = 1, flat = false;
+        const clock = new THREE.Clock();
+        new GLTFLoader().load('../assets/models/Fox.glb', gltf => {
+            fox = gltf.scene;
+            fox.traverse(o => { if (o.isMesh) o.castShadow = true; });
+            mixer = new THREE.AnimationMixer(fox);
+            const clip = gltf.animations.find(a => a.name === 'Survey') || gltf.animations[0];
+            if (clip) mixer.clipAction(clip).play();
+            build();
+        });
+
+        function build() {
+            content.clear();
+            const L = 25.8 * scale, Wd = 18.9 * scale, D = 7.5 * scale, cx = Wd / 2, cy = L / 2;
+            sun.position.set(cx - 0.6 * L, cy - 0.3 * L, -1.5 * L); sun.target.position.set(cx, cy, 0);
+            const sc = sun.shadow.camera; sc.left = sc.bottom = -L; sc.right = sc.top = L; sc.near = 0.1; sc.far = 5 * L; sc.updateProjectionMatrix();
+            // invisible plane on the lid that only receives the shadow
+            const ground = new THREE.Mesh(new THREE.PlaneGeometry(Wd, L), new THREE.ShadowMaterial({ opacity: 0.35, side: THREE.DoubleSide }));
+            ground.position.set(cx, cy, -0.05); ground.receiveShadow = true;
+            content.add(ground);
+            if (kind === 'fox' && fox) {
+                const holder = new THREE.Group();
+                holder.add(fox);
+                fox.rotation.set(0, 0, 0); fox.scale.setScalar(1); fox.position.set(0, 0, 0);
+                const box = new THREE.Box3().setFromObject(fox), size = box.getSize(new THREE.Vector3());
+                const s = (L * 0.7) / Math.max(size.x, size.z);
+                fox.scale.setScalar(s);
+                const c = box.getCenter(new THREE.Vector3());
+                fox.position.set(-c.x * s, -box.min.y * s, -c.z * s);
+                holder.rotation.x = -Math.PI / 2;       // glTF y-up -> model -z (out of the lid); the fox walks along the long edge
+                holder.position.set(cx, cy, 0);
+                content.add(holder);
+            } else if (kind === 'box') {
+                // the box itself (video), or a box standing on the printed lid (camera)
+                const geo = new THREE.BoxGeometry(Wd, L, D);
+                const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x1a73e8, transparent: true, opacity: 0.35, roughness: 0.5, depthWrite: false }));
+                m.position.set(cx, cy, flat ? -D / 2 : D / 2);
+                m.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0xffffff })));
+                content.add(m);
+            }
+        }
+        window.AR = {
+            setIntrinsics(f, cx, cy, w, h, near = 1, far = 5000) {
+                renderer.setSize(w, h, false);
+                camera.projectionMatrix.set(
+                    2 * f / w, 0, 1 - 2 * cx / w, 0,
+                    0, 2 * f / h, 2 * cy / h - 1, 0,
+                    0, 0, -(far + near) / (far - near), -2 * far * near / (far - near),
+                    0, 0, -1, 0);
+                camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+            },
+            setPose(R, t) {
+                anchor.matrix.set(R[0], R[1], R[2], t[0], R[3], R[4], R[5], t[1], R[6], R[7], R[8], t[2], 0, 0, 0, 1).premultiply(cvToGl);
+                anchor.matrixWorldNeedsUpdate = true; anchor.visible = true;
+            },
+            hide() { anchor.visible = false; },
+            setScale(s, isFlat) { scale = s; flat = !!isFlat; build(); },
+            setObject(k) { kind = k; build(); },
+        };
+        renderer.setAnimationLoop(() => { if (mixer) mixer.update(clock.getDelta()); renderer.render(scene, camera); });
+        window.dispatchEvent(new Event('ar-ready'));
+    </script>
+</body>
+
+</html>

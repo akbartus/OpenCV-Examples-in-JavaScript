@@ -3,42 +3,94 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Aruco Marker Detection in Image in OpenCV.js</title>
+    <title>ArUco marker detection · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 480px; }
+        .row figure img, .row figure canvas { width: 100%; }
+    </style>
 </head>
 
 <body>
-    <img id="input_image" src="markers.jpg" width="320" height="240">
-    <canvas id="output_canvas" width="320" height="240"></canvas>
-    <div id="threejs_canvas"></div>
-</body>
-<script async src="opencv.js" id="opencvjs" onload="main()"></script>
-<script>
-    async function main() {
-        console.log('main function');
+    <h1>ArUco marker detection</h1>
+    <p class="lead">ArUco markers are black-and-white square codes. The detector thresholds the image, finds square
+        contours, reads the bit grid inside each square and looks it up in a dictionary (here 4×4 bits, 100 ids).
+        Each detected marker gets its outline, first corner and id drawn.</p>
+    <span id="status">Loading OpenCV.js…</span>
 
-        let canvas = document.getElementById("output_canvas");
-        let ctx = canvas.getContext("2d");
+    <div class="toolbar">
+        <label>Your image <input type="file" id="file" accept="image/*"></label>
+    </div>
+    <div class="row">
+        <figure><img id="input_image" src="aruco_sheet_on_table.jpg" alt="Printed ArUco markers on a table"><figcaption>Input</figcaption></figure>
+        <figure><canvas id="output_canvas"></canvas><figcaption>Detected markers</figcaption></figure>
+    </div>
+    <pre id="info"></pre>
+    <p class="credit">Sample image: six DICT_4X4_100 markers (ids 7, 23, 42, 58, 71, 96) rendered as a printed A4 sheet
+        and placed in perspective, with shading, contact shadow and depth-of-field blur, on
+        <a href="https://commons.wikimedia.org/wiki/File:Handcraft_Vintage_Wooden_Table_(46307576835).jpg">"Handcraft Vintage Wooden Table"</a>
+        by Markus Spiske, <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>, via Wikimedia Commons; cropped and scaled to 960 px.</p>
 
-        let arucoDictionary = new cv.Dictionary(cv.DICT_4X4_100);
-        let parameters = new cv.DetectorParameters();
-        let inputImage = cv.imread(document.getElementById("input_image"));
-
-        let markerIds = new cv.Mat();
-        let markerCorners = new cv.MatVector();
-        let rgbImage = new cv.Mat();
-
-        cv.cvtColor(inputImage, rgbImage, cv.COLOR_RGBA2RGB, 0);
-        cv.detectMarkers(rgbImage, arucoDictionary, markerCorners, markerIds, parameters);
-        console.log(markerIds.data32S[0]); // to get the marker ID
-        if (markerIds.rows > 0) {
-            cv.drawDetectedMarkers(rgbImage, markerCorners, markerIds);
-            cv.imshow(canvas, rgbImage);
-        } else {
-            cv.imshow(canvas, inputImage);
+    <script>
+        const $ = id => document.getElementById(id);
+        // cv.imread(<img>) uses the *displayed* size of the image (CSS may shrink it), so read the
+        // image at its natural size through an off-screen canvas instead.
+        function imreadNatural(im) {
+            const c = document.createElement('canvas');
+            c.width = im.naturalWidth; c.height = im.naturalHeight;
+            c.getContext('2d').drawImage(im, 0, 0);
+            return cv.imread(c);
         }
-    }
-</script>
+        // resolves when every <img> on the page has finished loading
+        const imagesLoaded = () => Promise.all([...document.images].map(im => im.complete ? 0 : new Promise(r => im.onload = im.onerror = r)));
+        // OpenCV >= 4.7 moved ArUco from contrib into the main objdetect module, so the standard opencv.js
+        // build includes it. The API is class based: cv.aruco_ArucoDetector.
+        let detector, rgb, corners, ids, rejected;
+        function initAruco() {
+            const dictionary = cv.getPredefinedDictionary(cv.DICT_4X4_100);
+            const parameters = new cv.aruco_DetectorParameters();
+            const refineParameters = new cv.aruco_RefineParameters(10, 3, true);
+            detector = new cv.aruco_ArucoDetector(dictionary, parameters, refineParameters);
+            dictionary.delete(); parameters.delete(); refineParameters.delete();   // the detector keeps copies
+            rgb = new cv.Mat();
+            corners = new cv.MatVector();   // one 1x4 CV_32FC2 Mat per marker
+            ids = new cv.Mat();             // N x 1 CV_32S
+            rejected = new cv.MatVector();  // candidates that were square but did not decode
+        }
+        // detects markers in an RGBA Mat and returns the RGB image with the markers drawn
+        function detectAruco(rgba) {
+            cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);   // drawDetectedMarkers needs 1 or 3 channels
+            detector.detectMarkers(rgb, corners, ids, rejected);
+            if (ids.rows > 0) cv.drawDetectedMarkers(rgb, corners, ids);
+            return Array.from(ids.data32S.slice(0, ids.rows));
+        }
+
+        function run() {
+            const rgba = imreadNatural($('input_image'));
+            const found = detectAruco(rgba);
+            cv.imshow('output_canvas', rgb);
+            rgba.delete();
+            $('info').textContent = found.length ? `Found ${found.length} marker(s): ids ${found.join(', ')}` : 'No markers found.';
+            window.__debug = { ids: found };
+        }
+
+        window.Module = {
+            async onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                initAruco();
+                await imagesLoaded();
+                run();
+            }
+        };
+        $('file').onchange = e => {
+            const f = e.target.files[0]; if (!f) return;
+            $('input_image').onload = () => detector && run();
+            $('input_image').src = URL.createObjectURL(f);
+        };
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
 
 </html>

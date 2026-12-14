@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Background Removal in a Photo (GrabCut) · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .stage > canvas + canvas { cursor: crosshair; touch-action: none; }
+        #result { background: repeating-conic-gradient(#e8eaed 0 25%, #fff 0 50%) 0 0 / 20px 20px; }
+    </style>
+</head>
+
+<body>
+    <h1>Background removal in a photo</h1>
+    <p class="lead">GrabCut segments an object from a rough box: it fits colour models (Gaussian mixtures) to
+        the inside and outside of the box and solves a graph cut. Fix mistakes with strokes and run again.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <label>Photo <input type="file" id="file" accept="image/*"></label>
+        <label>Tool
+            <select id="tool">
+                <option value="rect">Draw box around object</option>
+                <option value="fg">Brush: keep (foreground)</option>
+                <option value="bg">Brush: remove (background)</option>
+            </select>
+        </label>
+        <button id="btnRun" disabled>Cut out</button>
+        <button id="btnReset" class="outlined" disabled>Reset</button>
+        <a id="download" download="cutout.png">Download PNG</a>
+    </div>
+
+    <div class="row">
+        <figure>
+            <div class="stage"><canvas id="photo"></canvas><canvas id="overlay"></canvas></div>
+            <figcaption>Draw a box, then press Cut out. Use the brushes to refine.</figcaption>
+        </figure>
+        <figure><canvas id="result"></canvas><figcaption>Cut-out (transparent background)</figcaption></figure>
+    </div>
+    <pre id="info"></pre>
+
+    <p class="lead" style="font-size: 0.85em">Sample photo: <a href="https://commons.wikimedia.org/wiki/File:Fat_Cat_(5003912406).jpg">"Fat Cat (5003912406)"</a> by allen watkin from London, UK, <a href="https://creativecommons.org/licenses/by-sa/2.0/">CC BY-SA 2.0</a>, via Wikimedia Commons; resized.</p>
+    <script>
+        const $ = id => document.getElementById(id);
+        const MAX = 640;                     // GrabCut is O(pixels): work on a downscaled copy
+        let img = null, mask = null, bgdModel = null, fgdModel = null, rect = null, hasModel = false;
+        const overlay = $('overlay'), octx = overlay.getContext('2d');
+
+        window.Module = {
+            onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                const im = new Image(); im.onload = () => load(im); im.src = 'grabcut_cat.jpg';
+                $('btnRun').disabled = $('btnReset').disabled = false;
+            }
+        };
+
+        function load(source) {
+            const full = cv.imread(source);
+            const s = Math.min(1, MAX / Math.max(full.cols, full.rows));
+            if (img) img.delete();
+            img = new cv.Mat();
+            cv.resize(full, img, new cv.Size(Math.round(full.cols * s), Math.round(full.rows * s)), 0, 0, cv.INTER_AREA);
+            full.delete();
+            cv.cvtColor(img, img, cv.COLOR_RGBA2RGB);           // grabCut needs CV_8UC3
+            $('photo').width = overlay.width = img.cols;
+            $('photo').height = overlay.height = img.rows;
+            cv.imshow('photo', img);
+            reset();
+            // a sensible starting box for the sample photo
+            rect = { x: img.cols * 0.22, y: img.rows * 0.33, w: img.cols * 0.5, h: img.rows * 0.38 };
+            drawOverlay();
+        }
+
+        function reset() {
+            [mask, bgdModel, fgdModel].forEach(m => m && m.delete());
+            mask = cv.Mat.zeros(img.rows, img.cols, cv.CV_8UC1);
+            bgdModel = new cv.Mat(); fgdModel = new cv.Mat();
+            hasModel = false; rect = null;
+            octx.clearRect(0, 0, overlay.width, overlay.height);
+            const r = $('result'); r.width = img.cols; r.height = img.rows; r.getContext('2d').clearRect(0, 0, r.width, r.height);
+            $('info').textContent = '';
+        }
+
+        function drawOverlay() {
+            octx.clearRect(0, 0, overlay.width, overlay.height);
+            if (hasModel) {
+                // tint the removed area so the current segmentation is visible
+                const id = octx.createImageData(overlay.width, overlay.height);
+                for (let i = 0; i < mask.data.length; i++) {
+                    const v = mask.data[i];
+                    if (v === cv.GC_BGD || v === cv.GC_PR_BGD) { id.data[4 * i] = 32; id.data[4 * i + 1] = 33; id.data[4 * i + 2] = 36; id.data[4 * i + 3] = 150; }
+                }
+                octx.putImageData(id, 0, 0);
+            }
+            if (rect && !hasModel) {
+                octx.lineWidth = 3; octx.strokeStyle = '#1a73e8'; octx.setLineDash([10, 6]);
+                octx.strokeRect(rect.x, rect.y, rect.w, rect.h); octx.setLineDash([]);
+            }
+        }
+
+        function run() {
+            if (!rect && !hasModel) { $('info').textContent = 'Draw a box around the object first.'; return; }
+            const t0 = performance.now();
+            if (!hasModel) {
+                // keep the box inside the image (a box dragged past the edge would make grabCut throw)
+                const x = Math.max(0, Math.round(rect.x)), y = Math.max(0, Math.round(rect.y));
+                const r = new cv.Rect(x, y, Math.min(img.cols - x, Math.round(rect.w)), Math.min(img.rows - y, Math.round(rect.h)));
+                if (r.width < 8 || r.height < 8) { $('info').textContent = 'The box is too small.'; return; }
+                cv.grabCut(img, mask, r, bgdModel, fgdModel, 5, cv.GC_INIT_WITH_RECT);
+                hasModel = true;
+            } else {
+                cv.grabCut(img, mask, new cv.Rect(0, 0, 1, 1), bgdModel, fgdModel, 3, cv.GC_INIT_WITH_MASK);
+            }
+            const ms = performance.now() - t0;
+            // RGBA cut-out: alpha = 255 for (probable) foreground
+            const out = new cv.Mat(img.rows, img.cols, cv.CV_8UC4);
+            const s = img.data, o = out.data, m = mask.data;
+            for (let i = 0; i < m.length; i++) {
+                const keep = m[i] === cv.GC_FGD || m[i] === cv.GC_PR_FGD;
+                o[4 * i] = s[3 * i]; o[4 * i + 1] = s[3 * i + 1]; o[4 * i + 2] = s[3 * i + 2]; o[4 * i + 3] = keep ? 255 : 0;
+            }
+            cv.imshow('result', out);
+            out.delete();
+            $('download').href = $('result').toDataURL('image/png');
+            drawOverlay();
+            let kept = 0;
+            for (let i = 0; i < m.length; i++) if (m[i] === cv.GC_FGD || m[i] === cv.GC_PR_FGD) kept++;
+            window.__debug = { ms, foregroundFraction: kept / m.length };
+            $('info').textContent = `GrabCut ${ms.toFixed(0)} ms on ${img.cols}×${img.rows}. Refine with the brushes and press Cut out again.`;
+        }
+
+        // ---------- pointer interaction ----------
+        let start = null, painting = false;
+        const pos = e => {
+            const b = overlay.getBoundingClientRect();
+            return [(e.clientX - b.left) * overlay.width / b.width, (e.clientY - b.top) * overlay.height / b.height];
+        };
+        function paint(x, y) {
+            const fg = $('tool').value === 'fg';
+            const r = Math.max(4, overlay.width / 80);
+            cv.circle(mask, new cv.Point(x, y), r, new cv.Scalar(fg ? cv.GC_FGD : cv.GC_BGD), -1);
+            octx.fillStyle = fg ? 'rgba(52,168,83,.8)' : 'rgba(234,67,53,.8)';
+            octx.beginPath(); octx.arc(x, y, r, 0, Math.PI * 2); octx.fill();
+        }
+        overlay.addEventListener('pointerdown', e => {
+            overlay.setPointerCapture(e.pointerId);
+            const [x, y] = pos(e);
+            if ($('tool').value === 'rect') { start = [x, y]; if (hasModel) reset(); }
+            else { if (!hasModel) { $('info').textContent = 'Run Cut out with a box first, then refine with brushes.'; return; } painting = true; paint(x, y); }
+        });
+        overlay.addEventListener('pointermove', e => {
+            const [x, y] = pos(e);
+            if (start) { rect = { x: Math.min(x, start[0]), y: Math.min(y, start[1]), w: Math.abs(x - start[0]), h: Math.abs(y - start[1]) }; drawOverlay(); }
+            else if (painting) paint(x, y);
+        });
+        overlay.addEventListener('pointerup', () => { start = null; painting = false; });
+
+        $('btnRun').onclick = () => { $('btnRun').disabled = true; setTimeout(() => { run(); $('btnRun').disabled = false; }, 30); };
+        $('btnReset').onclick = () => { reset(); };
+        $('file').onchange = e => {
+            const f = e.target.files[0]; if (!f) return;
+            const im = new Image(); im.onload = () => load(im); im.src = URL.createObjectURL(f);
+        };
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+
+</html>

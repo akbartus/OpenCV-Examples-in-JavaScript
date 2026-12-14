@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<!-- Region of interest (ROI), minimal version. Needs ladybird.jpg next to this file. -->
+<head><meta charset="utf-8"><title>Region of interest (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="img" src="ladybird.jpg" hidden>
+<canvas id="input"></canvas> <canvas id="out"></canvas>
+
+<script>
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));   // wait for the image
+    const src = cv.imread('img');                       // 1. image -> Mat (320 x 320 RGBA)
+
+    // 2. the rectangle must lie inside the image, otherwise roi() throws
+    const rect = new cv.Rect(135, 105, 140, 150);       // x, y, width, height: the ladybird
+
+    // 3. roi() returns a VIEW: no pixels are copied, it shares memory with src.
+    //    Processing only the ROI is faster and avoids false detections elsewhere.
+    const roi = src.roi(rect);
+    cv.imshow('out', roi);
+
+    // 4. a view writes through to its parent: blurring the ROI blurs that part of src
+    //    (use roi.clone() if you need an independent copy)
+    cv.blur(roi, roi, new cv.Size(9, 9));
+    cv.rectangle(src, new cv.Point(rect.x, rect.y), new cv.Point(rect.x + rect.width - 1, rect.y + rect.height - 1),
+                 [26, 115, 232, 255], 2);
+    cv.imshow('input', src);
+
+    // 5. delete the view too (that does not free src's pixels), then src
+    roi.delete(); src.delete();
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

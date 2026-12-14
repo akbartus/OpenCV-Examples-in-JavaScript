@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html>
+<!-- DPM (Deformable Part Models) person detection, minimal version. Needs person.xml (PASCAL VOC 2007 cascade model)
+     and pedestrians_dalhousie.jpg next to this file, and the custom build ../rapid_3d_tracking/opencv_rapid.js
+     (the official opencv.js has no dpm module). Serve the folder over http (fetch does not work from file://). -->
+<head>
+<meta charset="utf-8">
+<title>DPM person detection (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 24px; color: #202124; }
+    button { padding: 8px 20px; border: 0; border-radius: 18px; background: #1a73e8; color: #fff; cursor: pointer; }
+    button:disabled { background: #dadce0; cursor: default; }
+    label { margin-left: 12px; }
+    canvas { display: block; max-width: 100%; margin-top: 12px; border-radius: 8px; }
+    pre { background: #f1f3f4; padding: 12px; border-radius: 8px; }
+    .credit { font-size: 13px; color: #5f6368; }
+</style>
+</head>
+<body>
+<button id="run" disabled>Detect people</button>
+<label>Score threshold <input id="thresh" type="range" min="-1" max="2" step="0.05" value="-0.3"> <span id="threshVal">-0.30</span></label>
+<canvas id="out"></canvas>
+<pre id="info">Loading OpenCV.js…</pre>
+<p class="credit">Photo: <a href="https://commons.wikimedia.org/wiki/File:Pedestrians_crossing_rue_Dalhousie,_Quebec_City_01.jpg">"Pedestrians
+    crossing rue Dalhousie, Quebec City 01"</a> by Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0 1.0</a>,
+    via Wikimedia Commons; resized. Model: voc-release5 (Felzenszwalb, Girshick, McAllester, Ramanan), MIT licence, OpenCV cascade XML from opencv_extra.</p>
+
+<script src="../rapid_3d_tracking/opencv_rapid.js"></script>
+<script>
+const MAX_SIDE = 640;          // DPM time and memory grow with the pixel count: detect on a downscaled copy
+let dpm = null, img = null, boxes = [];
+
+const $ = id => document.getElementById(id);
+const loadImage = src => new Promise((ok, fail) => {
+    const im = new Image(); im.onload = () => ok(im); im.onerror = fail; im.src = src;
+});
+
+async function setup() {
+    // 1. the model: fetch the WHOLE xml text first (a truncated file aborts OpenCV's XML parser)
+    const xml = await (await fetch('person.xml')).text();
+    dpm = new cv.DPMJS();
+    if (!dpm.addModel('person', xml)) throw new Error('person.xml is not a DPM cascade model');
+    dpm.build();
+
+    // 2. the photo, scaled so its longer side is at most MAX_SIDE
+    const src = cv.imread(await loadImage('pedestrians_dalhousie.jpg'));   // RGBA
+    const k = Math.min(1, MAX_SIDE / Math.max(src.cols, src.rows));
+    img = new cv.Mat();
+    cv.resize(src, img, new cv.Size(Math.round(src.cols * k), Math.round(src.rows * k)), 0, 0, cv.INTER_AREA);
+    src.delete();
+    cv.imshow('out', img);
+}
+
+async function detect() {
+    $('run').disabled = true;
+    $('info').textContent = `Detecting on ${img.cols}x${img.rows}… (takes a second or two)`;
+    await new Promise(r => setTimeout(r, 50));       // let the browser paint the message before the long call
+
+    // the runtime aborts on bad input (no C++ exceptions), so check the size first
+    if (Math.min(img.rows, img.cols) < dpm.minImageSize()) { $('info').textContent = 'Image too small.'; $('run').disabled = false; return; }
+
+    // 3. detect: CV_32F, one row per detection [x, y, w, h, score, classIdx], best score first
+    const t0 = performance.now();
+    const det = dpm.detect(img);
+    const ms = performance.now() - t0;
+    boxes = [];
+    for (let i = 0; i < det.rows; i++) {
+        const [x, y, w, h, score] = det.data32F.subarray(i * 6, i * 6 + 5);
+        boxes.push({ x, y, w, h, score });
+    }
+    det.delete();
+    $('info').dataset.time = `${boxes.length} raw detections in ${ms.toFixed(0)} ms`;
+    draw();
+    $('run').disabled = false;
+}
+
+// 4. keep the boxes above the threshold, drop a box that overlaps a better one (IoU > 0.3), draw
+function iou(a, b) {
+    const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+    const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+    const inter = Math.max(0, w) * Math.max(0, h);
+    return inter / (a.w * a.h + b.w * b.h - inter);
+}
+function draw() {
+    const thresh = +$('thresh').value, keep = [];
+    for (const b of boxes) {                         // sorted best first
+        if (b.score >= thresh && !keep.some(k => iou(k, b) > 0.3)) keep.push(b);
+    }
+    const view = img.clone();
+    const color = new cv.Scalar(232, 23, 93, 255);
+    for (const b of keep) {
+        // boxes can extend past the image border (negative x / y): clip them
+        const x0 = Math.max(0, Math.round(b.x)), y0 = Math.max(0, Math.round(b.y));
+        const x1 = Math.min(view.cols - 1, Math.round(b.x + b.w)), y1 = Math.min(view.rows - 1, Math.round(b.y + b.h));
+        cv.rectangle(view, new cv.Point(x0, y0), new cv.Point(x1, y1), color, 2);
+        cv.putText(view, b.score.toFixed(2), new cv.Point(x0 + 3, Math.max(14, y0 + 14)), cv.FONT_HERSHEY_SIMPLEX, 0.5, color, 2);
+    }
+    cv.imshow('out', view);
+    view.delete();
+    $('info').textContent = `${$('info').dataset.time}; ${keep.length} people with score >= ${thresh.toFixed(2)}`;
+}
+
+(async () => {
+    cv = await cv;   // the custom build exports a Promise: wait for the WASM runtime
+    await setup();
+    $('info').textContent = 'Ready.';
+    $('run').disabled = false;
+    $('run').onclick = detect;
+    $('thresh').oninput = () => { $('threshVal').textContent = (+$('thresh').value).toFixed(2); if (boxes.length) draw(); };
+    detect();
+})();
+</script>
+</body>
+</html>

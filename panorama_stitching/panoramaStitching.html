@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Panorama Stitching · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        #pano { width: 100%; max-width: 1400px; background: repeating-conic-gradient(#0000 0 25%, #8881 0 50%) 0 0 / 24px 24px; }
+        #matches canvas { width: 100%; max-width: 900px; }
+        #matches { display: flex; flex-direction: column; gap: 12px; }
+    </style>
+</head>
+
+<body>
+    <h1>Panorama stitching</h1>
+    <p class="lead">OpenCV.js has no <code>cv.Stitcher</code>, so this page builds one: ORB/AKAZE features are matched
+        between every pair of photos, RANSAC finds a homography for each pair, the strongest pairs (a maximum
+        spanning tree) are chained to a central reference photo, every photo is warped onto one canvas and the overlaps are feather-blended
+        (distance-transform weights) after a per-image exposure gain. An optional cylindrical projection keeps
+        wide panoramas from stretching at the ends.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <button id="btnRun" disabled>Stitch</button>
+        <label>Sample <select id="sample">
+                <option value="boat">Boat (3 colour photos)</option>
+                <option value="budapest">Budapest (4 grayscale photos)</option>
+            </select></label>
+        <label>Your photos (2–6) <input type="file" id="file" accept="image/*" multiple></label>
+    </div>
+    <div class="toolbar">
+        <label>Features <select id="detector">
+                <option value="orb">ORB</option>
+                <option value="akaze">AKAZE</option>
+            </select></label>
+        <label>Model <select id="projection">
+                <option value="cylindrical">Panning camera: cylinder + homography</option>
+                <option value="planar">Planar homography</option>
+                <option value="affine">Flat scans: affine</option>
+            </select></label>
+        <label>Blend <select id="blend">
+                <option value="feather">Feather</option>
+                <option value="none">None (hard overwrite)</option>
+            </select></label>
+        <label>Feather sharpness <input type="range" id="sharp" min="1" max="6" step="1" value="2"></label>
+        <label><input type="checkbox" id="gain" checked> Exposure compensation</label>
+        <label><input type="checkbox" id="crop"> Crop to rectangle</label>
+        <label>Output scale <select id="outScale">
+                <option value="1">100 %</option>
+                <option value="0.75" selected>75 %</option>
+                <option value="0.5">50 %</option>
+            </select></label>
+        <a id="download" download="panorama.png" style="display:none">Download PNG</a>
+    </div>
+
+    <div class="row">
+        <figure style="width:100%"><canvas id="pano"></canvas>
+            <figcaption>Stitched panorama (transparent where no photo covers the canvas)</figcaption>
+        </figure>
+    </div>
+    <h3>Matches used (spanning-tree pairs)</h3>
+    <div id="matches"></div>
+    <pre id="info"></pre>
+
+    <script>
+        /*
+         * Pipeline (what cv::Stitcher does, simplified, written out by hand):
+         *  1. Load the photos (left→right) as RGBA Mats. Each photo also gets a mask (255 = valid pixel).
+         *  2. Optional cylindrical projection: estimate the focal length f from planar homographies
+         *     (Szeliski's "focal from homography" formula, as in OpenCV's autocalib), then remap every photo
+         *     onto a cylinder of radius f. On a cylinder a camera pan becomes (almost) a pure shift.
+         *  3. Detect ORB/AKAZE features on a down-scaled copy ("work scale", ~800 px wide) of each photo.
+         *  4. Match every pair i ↔ j with a brute-force Hamming matcher + Lowe's ratio test, then
+         *     findHomography(RANSAC) → H_ij (maps photo i into photo j) and its inlier count.
+         *  5. Keep a maximum spanning tree of the pairs (most inliers first), pick its centre photo as the
+         *     reference and multiply the homographies along the tree so every photo maps into the reference.
+         *  6. Transform the photo corners to find the size of the output canvas; add a translation so that
+         *     nothing has negative coordinates.
+         *  7. warpPerspective every photo (and its mask) into its own bounding box on that canvas.
+         *  8. Exposure compensation: one gain per photo from the mean brightness of the overlaps
+         *     (least squares, like OpenCV's GainCompensator).
+         *  9. Feather blending: weight = distanceTransform(mask)^p (large in the middle of a photo, 0 at its
+         *     border); result = Σ wᵢ·imgᵢ / Σ wᵢ. That hides seams; larger p → narrower transition (less ghosting).
+         */
+        const $ = id => document.getElementById(id);
+        const SAMPLES = {
+            boat: ['images/boat1.jpg', 'images/boat2.jpg', 'images/boat3.jpg'],
+            budapest: ['images/budapest1.jpg', 'images/budapest2.jpg', 'images/budapest3.jpg', 'images/budapest4.jpg'],
+        };
+        const WORK_WIDTH = 800;     // feature detection resolution
+        const MAX_INPUT = 1600;     // uploads are down-scaled to this longest side first
+        let userImages = null;      // HTMLCanvasElements from the file input
+        let busy = false;
+        window.__debug = {};
+
+        window.Module = {
+            onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                if (typeof cv.AKAZE !== 'function') $('detector').querySelector('[value=akaze]').disabled = true;
+                $('btnRun').disabled = false;
+            }
+        };
+
+        const tick = () => new Promise(r => setTimeout(r, 0));   // let the page repaint between steps
+        const setStatus = t => { $('status').textContent = t; };
+
+        // ---------- small 3x3 matrix helpers (row-major arrays of 9 numbers) ----------
+        const mul3 = (A, B) => {
+            const C = new Array(9).fill(0);
+            for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++)
+                for (let k = 0; k < 3; k++) C[r * 3 + c] += A[r * 3 + k] * B[k * 3 + c];
+            return C;
+        };
+        const inv3 = m => {
+            const [a, b, c, d, e, f, g, h, i] = m;
+            const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+            const det = a * A + b * B + c * C;
+            return [A, -(b * i - c * h), b * f - c * e, B, a * i - c * g, -(a * f - c * d), C, -(a * h - b * g), a * e - b * d]
+                .map(v => v / det);
+        };
+        const apply3 = (H, x, y) => {
+            const w = H[6] * x + H[7] * y + H[8];
+            return [(H[0] * x + H[1] * y + H[2]) / w, (H[3] * x + H[4] * y + H[5]) / w];
+        };
+        const I3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+        const diag = (s) => [s, 0, 0, 0, s, 0, 0, 0, 1];
+        const transl = (tx, ty) => [1, 0, tx, 0, 1, ty, 0, 0, 1];
+
+        // ---------- loading ----------
+        function loadImage(url) {
+            return new Promise((res, rej) => {
+                const img = new Image();
+                img.onload = () => res(img); img.onerror = () => rej(new Error('cannot load ' + url));
+                img.src = url;
+            });
+        }
+        // Draw an image into a canvas no larger than maxSide and return it (cv.imread can read canvases).
+        function toCanvas(img, maxSide) {
+            const s = Math.min(1, maxSide / Math.max(img.width, img.height));
+            const c = document.createElement('canvas');
+            c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+            c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+            return c;
+        }
+
+        $('file').addEventListener('change', async e => {
+            const files = [...e.target.files].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+            if (files.length < 2 || files.length > 6) { setStatus('Please pick 2–6 photos'); userImages = null; return; }
+            userImages = [];
+            for (const f of files) {
+                const url = URL.createObjectURL(f);
+                userImages.push(toCanvas(await loadImage(url), MAX_INPUT));
+                URL.revokeObjectURL(url);
+            }
+            setStatus(`${files.length} photos loaded (sorted by file name) — press Stitch`);
+        });
+        $('sample').addEventListener('change', () => {
+            userImages = null; $('file').value = '';
+            // the Budapest set is a flat map scanned in tiles: a plane, so plain homographies are exact
+            // (scanner = no perspective), so a 6-parameter affine model is more robust than a homography
+            $('projection').value = $('sample').value === 'budapest' ? 'affine' : 'cylindrical';
+        });
+        $('btnRun').addEventListener('click', () => run().catch(err => { console.error(err); setStatus('Error: ' + err.message); busy = false; }));
+
+        // ---------- step 2: cylindrical projection ----------
+        // For every output pixel (u,v) on the cylinder: θ = (u-cx')/f, h = (v-cy)/f,
+        // source pixel x = f·tanθ + cx, y = f·h / cosθ + cy.  cv.remap does the sampling.
+        function cylindrical(src, mask, f) {
+            const w = src.cols, h = src.rows, cx = w / 2, cy = h / 2;
+            const halfW = Math.ceil(f * Math.atan(cx / f));
+            const outW = 2 * halfW;
+            const mapX = new cv.Mat(h, outW, cv.CV_32FC1), mapY = new cv.Mat(h, outW, cv.CV_32FC1);
+            const mx = mapX.data32F, my = mapY.data32F;
+            for (let u = 0; u < outW; u++) {
+                const th = (u - halfW) / f, tx = f * Math.tan(th) + cx, ic = 1 / Math.cos(th);
+                for (let v = 0; v < h; v++) {
+                    mx[v * outW + u] = tx;
+                    my[v * outW + u] = (v - cy) * ic + cy;
+                }
+            }
+            const dst = new cv.Mat(), dmask = new cv.Mat();
+            cv.remap(src, dst, mapX, mapY, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0, 0, 0, 0));
+            cv.remap(mask, dmask, mapX, mapY, cv.INTER_NEAREST, cv.BORDER_CONSTANT, new cv.Scalar(0));
+            mapX.delete(); mapY.delete();
+            return { img: dst, mask: dmask };
+        }
+
+        // Focal length from a homography between two photos taken by a rotating camera (OpenCV autocalib,
+        // focalsFromHomography). H must use coordinates centred on the principal point.
+        function focalsFromHomography(h) {
+            let f0 = null, f1 = null, d1, d2, v1, v2;
+            d1 = h[6] * h[7]; d2 = (h[7] - h[6]) * (h[7] + h[6]);
+            v1 = -(h[0] * h[1] + h[3] * h[4]) / d1; v2 = (h[0] * h[0] + h[3] * h[3] - h[1] * h[1] - h[4] * h[4]) / d2;
+            if (v1 < v2) [v1, v2] = [v2, v1];
+            if (v1 > 0 && v2 > 0) f1 = Math.sqrt(Math.abs(d1) > Math.abs(d2) ? v1 : v2); else if (v1 > 0) f1 = Math.sqrt(v1);
+            d1 = h[0] * h[3] + h[1] * h[4]; d2 = h[0] * h[0] + h[1] * h[1] - h[3] * h[3] - h[4] * h[4];
+            v1 = -h[2] * h[5] / d1; v2 = (h[5] * h[5] - h[2] * h[2]) / d2;
+            if (v1 < v2) [v1, v2] = [v2, v1];
+            if (v1 > 0 && v2 > 0) f0 = Math.sqrt(Math.abs(d1) > Math.abs(d2) ? v1 : v2); else if (v1 > 0) f0 = Math.sqrt(v1);
+            return f0 && f1 ? Math.sqrt(f0 * f1) : null;
+        }
+
+        // ---------- step 3: features on the work-scale copy ----------
+        function detect(img, scale, kind) {
+            const small = new cv.Mat(), gray = new cv.Mat();
+            cv.resize(img, small, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
+            cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
+            const det = kind === 'akaze' ? new cv.AKAZE() : new cv.ORB(3000);
+            const kp = new cv.KeyPointVector(), desc = new cv.Mat(), none = new cv.Mat();
+            det.detectAndCompute(gray, none, kp, desc);
+            const pts = [];
+            for (let i = 0; i < kp.size(); i++) { const p = kp.get(i).pt; pts.push([p.x, p.y]); }
+            det.delete(); kp.delete(); none.delete(); gray.delete();
+            return { small, pts, desc };
+        }
+
+        // ---------- step 4: ratio-test matching + RANSAC homography ----------
+        // A homography has 8 degrees of freedom and extrapolates badly when the inliers sit in a thin strip;
+        // for flat scans (no perspective) the 6-dof affine model of estimateAffine2D is safer.
+        function fitModel(src, dst, affine, thr, mask) {
+            const M = affine ? cv.estimateAffine2D(src, dst, mask, cv.RANSAC, thr)
+                : cv.findHomography(src, dst, cv.RANSAC, thr, mask);
+            const H = M.empty() ? null : affine ? [...M.data64F, 0, 0, 1] : Array.from(M.data64F);
+            M.delete();
+            return H;
+        }
+
+        function matchPair(a, b, affine) {
+            const matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
+            const knn = new cv.DMatchVectorVector();
+            matcher.knnMatch(a.desc, b.desc, knn, 2);
+            const good = [];
+            for (let i = 0; i < knn.size(); i++) {
+                const m = knn.get(i);
+                if (m.size() >= 2) {
+                    const m0 = m.get(0), m1 = m.get(1);
+                    if (m0.distance < 0.75 * m1.distance) good.push([m0.queryIdx, m0.trainIdx]);
+                }
+                m.delete();
+            }
+            knn.delete(); matcher.delete();
+            if (good.length < 8) return { good, H: null, inliers: 0, inlierMask: [] };
+            const src = cv.matFromArray(good.length, 1, cv.CV_32FC2, good.flatMap(([q]) => a.pts[q]));
+            const dst = cv.matFromArray(good.length, 1, cv.CV_32FC2, good.flatMap(([, t]) => b.pts[t]));
+            const mask = new cv.Mat();
+            const H = fitModel(src, dst, affine, 3, mask);
+            const inlierMask = Array.from(mask.data || []);
+            src.delete(); dst.delete(); mask.delete();
+            return { good, H, inliers: inlierMask.filter(v => v).length, inlierMask };
+        }
+
+        // Match every pair of photos (n ≤ 6 → at most 15 pairs), so the order of the photos does not matter
+        // and 2-D mosaics (e.g. scanned map tiles) work as well as left→right sweeps.
+        function featuresAndMatches(imgs, kind, affine) {
+            const scale = Math.min(1, WORK_WIDTH / imgs[0].img.cols);
+            const feats = imgs.map(o => detect(o.img, scale, kind));
+            const pairs = [];
+            for (let i = 0; i < feats.length; i++) for (let j = i + 1; j < feats.length; j++) {
+                const p = matchPair(feats[i], feats[j], affine);
+                p.i = i; p.j = j;
+                // OpenCV's acceptance test: inliers / (8 + 0.3 · matches) > 1
+                p.ok = !!p.H && p.inliers >= 12 && p.inliers > 8 + 0.3 * p.good.length;
+                pairs.push(p);
+            }
+            return { scale, feats, pairs };
+        }
+        const freeFeats = fm => fm.feats.forEach(f => { f.small.delete(); f.desc.delete(); });
+
+        // Step 5a: keep the strongest connections only — a maximum spanning tree over the inlier counts
+        // (Kruskal + union-find). Returns the tree edges, or null if some photo is not connected.
+        function spanningTree(pairs, n) {
+            const parent = [...Array(n).keys()], find = x => parent[x] === x ? x : (parent[x] = find(parent[x]));
+            const edges = [];
+            for (const p of pairs.filter(p => p.ok).sort((a, b) => b.inliers - a.inliers)) {
+                const ri = find(p.i), rj = find(p.j);
+                if (ri !== rj) { parent[ri] = rj; edges.push(p); }
+            }
+            return edges.length === n - 1 ? edges : null;
+        }
+
+        // Step 5b: pick the reference = the tree's centre (smallest worst-case chain length, ties → middle photo),
+        // then walk the tree and multiply homographies so that toRef[k] maps photo k into the reference.
+        function chainToReference(edges, n, scale) {
+            const adj = [...Array(n)].map(() => []);
+            edges.forEach(e => { adj[e.i].push(e); adj[e.j].push(e); });
+            const depth = r => {
+                const d = new Array(n).fill(-1); d[r] = 0; const q = [r];
+                while (q.length) { const u = q.shift(); for (const e of adj[u]) { const v = e.i === u ? e.j : e.i; if (d[v] < 0) { d[v] = d[u] + 1; q.push(v); } } }
+                return Math.max(...d);
+            };
+            let ref = 0, best = Infinity;
+            for (let r = 0; r < n; r++) {
+                const score = depth(r) * 100 + Math.abs(r - (n - 1) / 2);
+                if (score < best) { best = score; ref = r; }
+            }
+            const S = diag(scale), Sinv = inv3(S);
+            const toRef = new Array(n); toRef[ref] = I3;
+            const q = [ref], order = [];
+            while (q.length) {
+                const u = q.shift();
+                for (const e of adj[u]) {
+                    const v = e.i === u ? e.j : e.i; if (toRef[v]) continue;
+                    const H = mul3(Sinv, mul3(e.H, S));            // e.H maps e.i → e.j at work scale; lift to output scale
+                    toRef[v] = mul3(toRef[u], v === e.i ? H : inv3(H));
+                    q.push(v); order.push(v);
+                }
+            }
+            return { ref, toRef, order };
+        }
+
+        // Inlier correspondences of an accepted pair, as [[xi,yi],[xj,yj]] at output scale.
+        const inlierPts = (fm, p) => p.good.filter((_, k) => p.inlierMask[k])
+            .map(([q, t]) => [fm.feats[p.i].pts[q].map(v => v / fm.scale), fm.feats[p.j].pts[t].map(v => v / fm.scale)]);
+
+        // Step 5c: a tree uses only n−1 of the overlaps, so small errors add up along a chain (visible as ghosting
+        // where photos at the two ends of a chain overlap). Cheap fix instead of full bundle adjustment:
+        // re-estimate each photo's homography (in tree order) from its matches with all photos placed so far, twice.
+        function refine(fm, ref, toRef, order, affine) {
+            const placed = new Set([ref]);
+            // pass 1 uses the photos placed so far; pass 2 (everyone placed) uses every overlap of each photo
+            for (let pass = 0; pass < 2; pass++) for (const v of order) {
+                const src = [], dst = [];
+                for (const p of fm.pairs) {
+                    if (!p.ok) continue;
+                    const u = p.i === v ? p.j : p.j === v ? p.i : -1;
+                    if (u < 0 || !placed.has(u)) continue;
+                    for (const [a, b] of inlierPts(fm, p)) {
+                        const [pv, pu] = p.i === v ? [a, b] : [b, a];
+                        src.push(...pv); dst.push(...apply3(toRef[u], pu[0], pu[1]));
+                    }
+                }
+                const sm = cv.matFromArray(src.length / 2, 1, cv.CV_32FC2, src), dm = cv.matFromArray(dst.length / 2, 1, cv.CV_32FC2, dst);
+                const inl = new cv.Mat(), H = fitModel(sm, dm, affine, 3 / fm.scale, inl);
+                if (H) toRef[v] = H;
+                sm.delete(); dm.delete(); inl.delete();
+                placed.add(v);
+            }
+        }
+
+        // Mean distance (output px) between matched inliers of every accepted pair once both are mapped
+        // into the reference frame: 0 = perfect alignment, a few px = visible ghosting.
+        function alignmentError(fm, toRef) {
+            let sum = 0, cnt = 0;
+            for (const p of fm.pairs) if (p.ok) for (const [a, b] of inlierPts(fm, p)) {
+                const [x1, y1] = apply3(toRef[p.i], a[0], a[1]), [x2, y2] = apply3(toRef[p.j], b[0], b[1]);
+                sum += Math.hypot(x1 - x2, y1 - y2); cnt++;
+            }
+            return cnt ? sum / cnt : 0;
+        }
+
+        // Draw the pairs used by the tree side by side: inliers green, rejected ratio-test matches red.
+        function showMatches(fm, edges) {
+            const box = $('matches'); box.innerHTML = '';
+            edges.forEach(p => {
+                const A = fm.feats[p.i].small, B = fm.feats[p.j].small;
+                const ca = document.createElement('canvas'), cb = document.createElement('canvas');
+                cv.imshow(ca, A); cv.imshow(cb, B);
+                const c = document.createElement('canvas');
+                c.width = A.cols + B.cols; c.height = Math.max(A.rows, B.rows);
+                const ctx = c.getContext('2d');
+                ctx.drawImage(ca, 0, 0); ctx.drawImage(cb, A.cols, 0);
+                ctx.lineWidth = 1;
+                p.good.forEach(([q, t], k) => {
+                    const inl = p.inlierMask[k];
+                    if (!inl && k % 3) return;                         // draw only every 3rd outlier
+                    ctx.strokeStyle = inl ? 'rgba(52,168,83,.8)' : 'rgba(234,67,53,.6)';
+                    const [x1, y1] = fm.feats[p.i].pts[q], [x2, y2] = fm.feats[p.j].pts[t];
+                    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2 + A.cols, y2); ctx.stroke();
+                });
+                const fig = document.createElement('figure');
+                const cap = document.createElement('figcaption');
+                cap.textContent = `Photo ${p.i + 1} ↔ ${p.j + 1}: ${p.good.length} ratio-test matches, ${p.inliers} RANSAC inliers (green)`;
+                fig.append(c, cap); box.append(fig);
+            });
+        }
+
+        // ---------- main ----------
+        async function run() {
+            if (busy) return; busy = true;
+            $('btnRun').disabled = true; $('download').style.display = 'none';
+            const opt = {
+                kind: $('detector').value, cyl: $('projection').value === 'cylindrical', affine: $('projection').value === 'affine',
+                feather: $('blend').value === 'feather', p: +$('sharp').value,
+                gain: $('gain').checked, crop: $('crop').checked, outScale: +$('outScale').value,
+            };
+            const T = {}; let t0 = performance.now();
+            const lap = name => { const t = performance.now(); T[name] = Math.round(t - t0); t0 = t; };
+
+            // 1. load
+            setStatus('Loading photos…'); await tick();
+            const canvases = userImages || await Promise.all(SAMPLES[$('sample').value].map(async u => toCanvas(await loadImage(u), MAX_INPUT)));
+            let imgs = canvases.map(c => {
+                const full = cv.imread(c), img = new cv.Mat();
+                cv.resize(full, img, new cv.Size(0, 0), opt.outScale, opt.outScale, cv.INTER_AREA);
+                full.delete();
+                const mask = new cv.Mat(img.rows, img.cols, cv.CV_8UC1, new cv.Scalar(255));
+                return { img, mask };
+            });
+            // all photos are resized to the height of the first one so the work scale is shared
+            for (const o of imgs) if (o.img.rows !== imgs[0].img.rows) {
+                const s = imgs[0].img.rows / o.img.rows, r = new cv.Mat(), m = new cv.Mat();
+                cv.resize(o.img, r, new cv.Size(Math.round(o.img.cols * s), imgs[0].img.rows));
+                cv.resize(o.mask, m, new cv.Size(r.cols, r.rows), 0, 0, cv.INTER_NEAREST);
+                o.img.delete(); o.mask.delete(); o.img = r; o.mask = m;
+            }
+            lap('load');
+
+            // 3+4 (planar). Needed for the final result in planar mode, and for the focal estimate otherwise.
+            const n = imgs.length;
+            setStatus('Detecting and matching features…'); await tick();
+            let fm = featuresAndMatches(imgs, opt.kind, opt.affine);
+            let edges = spanningTree(fm.pairs, n);
+            lap('features+matching (planar)');
+            let focal = null;
+            if (opt.cyl && edges) {
+                // 2. focal length (at output scale) from the planar homographies: H in centred coordinates
+                const s = fm.scale, fs = [];
+                edges.forEach(p => {
+                    const a = imgs[p.i].img, b = imgs[p.j].img;
+                    const Hfull = mul3(inv3(diag(s)), mul3(p.H, diag(s)));
+                    const Hc = mul3(transl(-b.cols / 2, -b.rows / 2), mul3(Hfull, transl(a.cols / 2, a.rows / 2)));
+                    const f = focalsFromHomography(Hc.map(v => v / Hc[8]));
+                    if (f) fs.push(f);
+                });
+                fs.sort((a, b) => a - b);
+                focal = fs.length ? fs[fs.length >> 1] : imgs[0].img.cols;   // median, fallback ≈ 53° FOV
+                setStatus(`Cylindrical warp (f = ${focal.toFixed(0)} px)…`); await tick();
+                imgs = imgs.map(o => { const c = cylindrical(o.img, o.mask, focal); o.img.delete(); o.mask.delete(); return c; });
+                freeFeats(fm);
+                lap('cylindrical warp');
+                fm = featuresAndMatches(imgs, opt.kind, opt.affine);
+                edges = spanningTree(fm.pairs, n);
+                lap('features+matching (cylinder)');
+            }
+            if (!edges) {
+                showMatches(fm, fm.pairs.filter(p => p.j === p.i + 1));
+                freeFeats(fm); imgs.forEach(o => { o.img.delete(); o.mask.delete(); });
+                setStatus('Some photos do not overlap enough with any other photo');
+                $('info').textContent = fm.pairs.map(p => `Pair ${p.i + 1}↔${p.j + 1}: ${p.good.length} matches, ${p.inliers} inliers${p.ok ? '' : ' (rejected)'}`).join('\n');
+                $('btnRun').disabled = false; busy = false; return;
+            }
+            showMatches(fm, edges);
+
+            // 5. chain the homographies along the tree to the reference photo
+            const { ref, toRef, order } = chainToReference(edges, n, fm.scale);
+            const errTree = alignmentError(fm, toRef);
+            refine(fm, ref, toRef, order, opt.affine);
+            const errRefined = alignmentError(fm, toRef);
+            lap('align');
+
+            // 6. output bounds from the transformed corners
+            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+            const boxes = imgs.map((o, i) => {
+                let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+                for (const [x, y] of [[0, 0], [o.img.cols, 0], [o.img.cols, o.img.rows], [0, o.img.rows]]) {
+                    const [u, v] = apply3(toRef[i], x, y);
+                    x0 = Math.min(x0, u); y0 = Math.min(y0, v); x1 = Math.max(x1, u); y1 = Math.max(y1, v);
+                }
+                minX = Math.min(minX, x0); minY = Math.min(minY, y0); maxX = Math.max(maxX, x1); maxY = Math.max(maxY, y1);
+                return [x0, y0, x1, y1];
+            });
+            const W = Math.ceil(maxX - minX) + 4, Hh = Math.ceil(maxY - minY) + 4;
+            if (W * Hh > 40e6) throw new Error(`panorama would be ${W}×${Hh} px — the homographies diverged; try cylindrical or a lower output scale`);
+
+            // 7. warp each photo into its own bounding box. Panorama coords = reference coords − (minX,minY) + 2;
+            //    each box gets a 2 px margin so its mask has a zero border for distanceTransform.
+            setStatus('Warping…'); await tick();
+            const warped = imgs.map((o, i) => {
+                const [x0, y0, x1, y1] = boxes[i];
+                const ox = Math.floor(x0 - minX), oy = Math.floor(y0 - minY);      // box origin on the panorama
+                const bw = Math.ceil(x1 - x0) + 5, bh = Math.ceil(y1 - y0) + 5;
+                const M = mul3(transl(-minX + 2 - ox, -minY + 2 - oy), toRef[i]);
+                const Mm = cv.matFromArray(3, 3, cv.CV_64F, M);
+                const img = new cv.Mat(), mask = new cv.Mat();
+                cv.warpPerspective(o.img, img, Mm, new cv.Size(bw, bh), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0, 0, 0, 0));
+                cv.warpPerspective(o.mask, mask, Mm, new cv.Size(bw, bh), cv.INTER_NEAREST, cv.BORDER_CONSTANT, new cv.Scalar(0));
+                // erode 1 px: edge pixels are half-black after bilinear interpolation
+                const k = cv.Mat.ones(3, 3, cv.CV_8U); cv.erode(mask, mask, k); k.delete();
+                Mm.delete(); o.img.delete(); o.mask.delete();
+                return { img, mask, x: ox, y: oy };
+            });
+            lap('warp');
+
+            // 8. exposure gains
+            const gains = opt.gain ? exposureGains(warped) : warped.map(() => 1);
+            lap('gain compensation');
+
+            // 9. blend
+            setStatus('Blending…'); await tick();
+            let pano = blend(warped, gains, W, Hh, opt);
+            lap('blend');
+            if (opt.crop) {
+                const r = cropRect(pano), c = pano.roi(r).clone();
+                pano.delete(); pano = c;
+            }
+            cv.imshow('pano', pano);
+            pano.delete();
+            warped.forEach(w => { w.img.delete(); w.mask.delete(); });
+            freeFeats(fm);
+
+            $('pano').toBlob(b => {
+                const a = $('download');
+                if (a.href) URL.revokeObjectURL(a.href);
+                a.href = URL.createObjectURL(b); a.style.display = '';
+            }, 'image/png');
+
+            const total = Object.values(T).reduce((a, b) => a + b, 0);
+            const info = [
+                `Photos: ${n}   reference: #${ref + 1}   features: ${opt.kind.toUpperCase()}   model: ${opt.cyl ? 'cylindrical (f = ' + focal.toFixed(0) + ' px) + homography' : opt.affine ? 'affine' : 'planar homography'}`,
+                `Keypoints per photo: ${fm.feats.map(f => f.pts.length).join(', ')}`,
+                `Pairs tested: ${fm.pairs.length}, accepted: ${fm.pairs.filter(p => p.ok).length}; spanning tree:`,
+                ...edges.map(p => `  ${p.i + 1}↔${p.j + 1}: ${p.good.length} matches, ${p.inliers} inliers (${(100 * p.inliers / p.good.length).toFixed(0)} %)`),
+                `Alignment error (mean inlier distance): tree ${errTree.toFixed(2)} px → refined ${errRefined.toFixed(2)} px`,
+                `Exposure gains: ${gains.map(g => g.toFixed(3)).join(', ')}`,
+                `Panorama: ${W} × ${Hh} px${opt.crop ? `, cropped to ${$('pano').width} × ${$('pano').height}` : ''}`,
+                `Timings (ms): ${Object.entries(T).map(([k, v]) => `${k} ${v}`).join(', ')}   total ${total}`,
+            ];
+            $('info').textContent = info.join('\n');
+            window.__debug = { n, W, H: Hh, focal, edges: edges.map(p => [p.i + 1, p.j + 1, p.good.length, p.inliers]), ref: ref + 1, errTree, errRefined, gains, timings: T, total };
+            setStatus(`Done in ${(total / 1000).toFixed(1)} s`);
+            $('btnRun').disabled = false; busy = false;
+        }
+
+        // Greedy crop: while some border row/column still contains empty (alpha 0) pixels, drop the border
+        // line that has the most of them. Not the optimal rectangle, but simple and good for panoramas.
+        function cropRect(img) {
+            const W = img.cols, d = img.data;
+            let x0 = 0, y0 = 0, x1 = W - 1, y1 = img.rows - 1;
+            const emptyRow = y => { let e = 0; for (let x = x0; x <= x1; x++) e += !d[(y * W + x) * 4 + 3]; return e / (x1 - x0 + 1); };
+            const emptyCol = x => { let e = 0; for (let y = y0; y <= y1; y++) e += !d[(y * W + x) * 4 + 3]; return e / (y1 - y0 + 1); };
+            while (x1 - x0 > 8 && y1 - y0 > 8) {
+                const c = [emptyRow(y0), emptyRow(y1), emptyCol(x0), emptyCol(x1)];
+                const m = Math.max(...c); if (!m) break;
+                const k = c.indexOf(m);
+                if (k === 0) y0++; else if (k === 1) y1--; else if (k === 2) x0++; else x1--;
+            }
+            return new cv.Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+        }
+
+        const luma = (d, k) => 0.299 * d[k] + 0.587 * d[k + 1] + 0.114 * d[k + 2];
+
+        // Least-squares gains (Brown & Lowe / OpenCV GainCompensator): for every overlapping pair (i,j) with
+        // N_ij shared pixels and mean brightness I_ij (of photo i inside the overlap) minimise
+        //   Σ N_ij [ (g_i I_ij − g_j I_ji)² / σN² + (1 − g_i)² / σg² ]
+        function exposureGains(warped) {
+            const n = warped.length, N = [], I = [];
+            for (let i = 0; i < n; i++) { N.push(new Array(n).fill(0)); I.push(new Array(n).fill(0)); }
+            for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+                const a = warped[i], b = warped[j];
+                const x0 = Math.max(a.x, b.x), y0 = Math.max(a.y, b.y);
+                const x1 = Math.min(a.x + a.img.cols, b.x + b.img.cols), y1 = Math.min(a.y + a.img.rows, b.y + b.img.rows);
+                let cnt = 0, si = 0, sj = 0;
+                for (let y = y0; y < y1; y += 2) for (let x = x0; x < x1; x += 2) {
+                    const pa = (y - a.y) * a.img.cols + (x - a.x), pb = (y - b.y) * b.img.cols + (x - b.x);
+                    if (!a.mask.data[pa] || !b.mask.data[pb]) continue;
+                    cnt++; si += luma(a.img.data, pa * 4); sj += luma(b.img.data, pb * 4);
+                }
+                if (cnt) { N[i][j] = N[j][i] = cnt; I[i][j] = si / cnt; I[j][i] = sj / cnt; }
+            }
+            const alpha = 1 / (10 * 10), beta = 1 / (0.1 * 0.1);          // 1/σN², 1/σg²
+            const A = [], b = new Array(n).fill(0);
+            for (let i = 0; i < n; i++) A.push(new Array(n).fill(0));
+            for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+                if (i === j || !N[i][j]) continue;
+                A[i][i] += N[i][j] * (alpha * I[i][j] * I[i][j] + beta);
+                A[i][j] -= N[i][j] * alpha * I[i][j] * I[j][i];
+                b[i] += N[i][j] * beta;
+            }
+            for (let i = 0; i < n; i++) if (!A[i][i]) { A[i][i] = 1; b[i] = 1; }
+            return solve(A, b);
+        }
+        function solve(A, b) {                       // Gaussian elimination with partial pivoting
+            const n = b.length;
+            for (let c = 0; c < n; c++) {
+                let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+                [A[c], A[p]] = [A[p], A[c]];[b[c], b[p]] = [b[p], b[c]];
+                for (let r = c + 1; r < n; r++) {
+                    const f = A[r][c] / A[c][c];
+                    for (let k = c; k < n; k++) A[r][k] -= f * A[c][k];
+                    b[r] -= f * b[c];
+                }
+            }
+            const x = new Array(n);
+            for (let r = n - 1; r >= 0; r--) {
+                let s = b[r]; for (let k = r + 1; k < n; k++) s -= A[r][k] * x[k];
+                x[r] = s / A[r][r];
+            }
+            return x;
+        }
+
+        // Feather blend: accumulate Σ w·g·img and Σ w in float buffers, then divide.
+        function blend(warped, gains, W, H, opt) {
+            const acc = new Float32Array(W * H * 3), wsum = new Float32Array(W * H);
+            const dist = new cv.Mat();
+            warped.forEach((w, i) => {
+                let wd;
+                if (opt.feather) { cv.distanceTransform(w.mask, dist, cv.DIST_L2, 3); wd = dist.data32F; }
+                const g = gains[i], d = w.img.data, m = w.mask.data, cols = w.img.cols;
+                for (let y = 0; y < w.img.rows; y++) {
+                    const Y = y + w.y; if (Y < 0 || Y >= H) continue;
+                    for (let x = 0; x < cols; x++) {
+                        const p = y * cols + x; if (!m[p]) continue;
+                        const X = x + w.x; if (X < 0 || X >= W) continue;
+                        const q = Y * W + X;
+                        if (opt.feather) {
+                            const wt = Math.pow(wd[p], opt.p);
+                            acc[q * 3] += wt * g * d[p * 4]; acc[q * 3 + 1] += wt * g * d[p * 4 + 1]; acc[q * 3 + 2] += wt * g * d[p * 4 + 2];
+                            wsum[q] += wt;
+                        } else {                                  // hard seam: later photos overwrite
+                            acc[q * 3] = g * d[p * 4]; acc[q * 3 + 1] = g * d[p * 4 + 1]; acc[q * 3 + 2] = g * d[p * 4 + 2];
+                            wsum[q] = 1;
+                        }
+                    }
+                }
+            });
+            dist.delete();
+            const out = new cv.Mat(H, W, cv.CV_8UC4, new cv.Scalar(0, 0, 0, 0)), o = out.data;
+            for (let q = 0; q < W * H; q++) {
+                const s = wsum[q]; if (!s) continue;
+                // out.data is a Uint8Array, which wraps (256 → 0) instead of clamping, so clamp by hand
+                o[q * 4] = Math.min(255, acc[q * 3] / s); o[q * 4 + 1] = Math.min(255, acc[q * 3 + 1] / s);
+                o[q * 4 + 2] = Math.min(255, acc[q * 3 + 2] / s); o[q * 4 + 3] = 255;
+            }
+            return out;
+        }
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+
+</html>

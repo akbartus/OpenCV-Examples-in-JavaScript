@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html>
+<!-- Bubble sheet (OMR) grading, minimal version. Needs sheet1.jpg (a filled-in answer sheet) next to this file. -->
+<head><meta charset="utf-8"><title>Bubble sheet grading (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="sheet" src="sheet1.jpg" hidden>
+<p id="info"></p>
+<canvas id="out"></canvas>
+
+<script>
+const OPTIONS = ['A', 'B', 'C', 'D', 'E'];   // bubbles per question
+const KEY = 'CADEB';                          // correct answers for questions 1..5
+
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));   // wait for the image
+    const src = cv.imread('sheet');
+    const gray = new cv.Mat(), edges = new cv.Mat(), warped = new cv.Mat(), bin = new cv.Mat();
+
+    // 1. grayscale, blur, Canny edges: the sheet's border becomes a closed outline
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, edges, new cv.Size(3, 3), 0);
+    cv.Canny(edges, edges, 75, 200);
+
+    // 2. the largest contour, simplified to a polygon, must have 4 corners: that is the sheet
+    let contours = new cv.MatVector(), hierarchy = new cv.Mat();
+    cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+    let best = 0;
+    for (let i = 1; i < contours.size(); i++) {
+        const a = contours.get(i), b = contours.get(best);
+        if (cv.contourArea(a) > cv.contourArea(b)) best = i;
+        a.delete(); b.delete();
+    }
+    const biggest = contours.get(best), approx = new cv.Mat();
+    cv.approxPolyDP(biggest, approx, 0.05 * cv.arcLength(biggest, true), true);
+    biggest.delete(); contours.delete(); hierarchy.delete();
+    if (approx.rows !== 4) throw new Error('sheet outline not found');
+
+    // 3. order the corners TL, TR, BR, BL (smallest x+y, smallest y-x, largest x+y, largest y-x) and
+    //    warp the sheet to a flat, upright rectangle (perspective transform)
+    const p = [0, 1, 2, 3].map(i => [approx.data32S[2 * i], approx.data32S[2 * i + 1]]);
+    const bySum = [...p].sort((a, b) => a[0] + a[1] - b[0] - b[1]), byDiff = [...p].sort((a, b) => a[1] - a[0] - b[1] + b[0]);
+    const [tl, tr, br, bl] = [bySum[0], byDiff[0], bySum[3], byDiff[3]];
+    const w = Math.hypot(tr[0] - tl[0], tr[1] - tl[1]), h = Math.hypot(bl[0] - tl[0], bl[1] - tl[1]);
+    const from = cv.matFromArray(4, 1, cv.CV_32FC2, [...tl, ...tr, ...br, ...bl]);
+    const to = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, h, 0, h]);
+    const M = cv.getPerspectiveTransform(from, to);
+    cv.warpPerspective(gray, warped, M, new cv.Size(w, h));
+    [approx, from, to, M].forEach(m => m.delete());
+
+    // 4. Otsu threshold, inverted: ink (and pencil marks) white, paper black
+    cv.threshold(warped, bin, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU);
+
+    // 5. bubbles = outer contours with a roughly square bounding box of at least 20 x 20 px
+    contours = new cv.MatVector(); hierarchy = new cv.Mat();
+    cv.findContours(bin, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+    let bubbles = [];
+    for (let i = 0; i < contours.size(); i++) {
+        const c = contours.get(i), r = cv.boundingRect(c);
+        c.delete();
+        if (r.width >= 20 && r.height >= 20 && Math.abs(r.width / r.height - 1) <= 0.1) bubbles.push(r);
+    }
+    contours.delete(); hierarchy.delete();
+
+    // 6. reading order: rows top to bottom, then left to right; every 5 bubbles make one question
+    bubbles.sort((a, b) => Math.abs(a.y - b.y) > a.height / 2 ? a.y - b.y : a.x - b.x);
+    const out = new cv.Mat(), answers = [];
+    let score = 0;
+    cv.cvtColor(bin, out, cv.COLOR_GRAY2RGBA);
+    for (let q = 0; q + OPTIONS.length <= bubbles.length; q += OPTIONS.length) {
+        // 7. the answer is the bubble with the most white ("ink") pixels inside it
+        let bestJ = 0, bestCount = -1;
+        bubbles.slice(q, q + OPTIONS.length).forEach((r, j) => {
+            const inner = bin.roi(new cv.Rect(r.x + 5, r.y + 5, r.width - 10, r.height - 10));   // skip the printed ring
+            const count = cv.countNonZero(inner);
+            inner.delete();
+            if (count > bestCount) { bestCount = count; bestJ = j; }
+            cv.rectangle(out, new cv.Point(r.x, r.y), new cv.Point(r.x + r.width, r.y + r.height), [0, 0, 255, 255], 2);
+        });
+        const r = bubbles[q + bestJ];
+        const right = OPTIONS[bestJ] === KEY[answers.length];   // green = matches the key, red = wrong
+        cv.circle(out, new cv.Point(r.x + r.width / 2, r.y + r.height / 2), r.width / 2, right ? [0, 255, 0, 255] : [255, 0, 0, 255], 3);
+        if (right) score++;
+        answers.push(`Q${answers.length + 1}: ${OPTIONS[bestJ]}`);
+    }
+    cv.imshow('out', out);
+    document.getElementById('info').textContent = answers.join('   ') + `   Score: ${score} / ${KEY.length}`;
+    [src, gray, edges, warped, bin, out].forEach(m => m.delete());   // 8. free everything
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

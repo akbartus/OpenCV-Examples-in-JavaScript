@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html>
+<!-- Planar image tracking + 3D cube overlay, minimal version. Needs box_top.jpg next to this file and ../assets/video/box.mp4. -->
+<head><meta charset="utf-8"><title>Planar image tracking (barebones)</title>
+<style>
+    body { font-family: sans-serif; margin: 16px; }
+    button { padding: 6px 16px; margin: 0 8px 8px 0; }
+    canvas { display: block; max-width: 100%; }
+</style>
+</head>
+<body>
+<button id="play" disabled>Play</button><span id="info">Loading OpenCV.js...</span>
+<canvas id="out"></canvas>
+<video id="video" src="../assets/video/box.mp4" muted playsinline loop style="display:none"></video>
+
+<script>
+const VIDEO = document.getElementById('video');
+const W = 640, H = 480;                               // the sample clip is 640x480
+const TARGET_WIDTH = 0.258;                           // the cookie box lid is 25.8 cm wide
+const f = (W / 2) / Math.tan(60 * Math.PI / 360);     // focal length from a 60° horizontal FOV (no calibration)
+let orbFrame, matcher, none, tPts = [], tDesc, tw, th, K, dist, boxPts, rgba, gray, prevGray, rvec, tvec, proj, ctx;
+let ref = [], cur = [], tracking = false;   // matched point pairs: target pixel coords <-> frame pixel coords
+
+var Module = { onRuntimeInitialized: async () => {
+    const img = new Image(); await new Promise(r => { img.onload = r; img.src = 'box_top.jpg'; });
+    // 1. the target: grey, at most 480 px (ORB is only scale-invariant within its pyramid)
+    orbFrame = new cv.ORB(1500); matcher = new cv.BFMatcher(cv.NORM_HAMMING, false); none = new cv.Mat();
+    const orbTarget = new cv.ORB(500), tRgba = cv.imread(img), tGray = new cv.Mat(), view = new cv.Mat();
+    const s = Math.min(1, 480 / Math.max(tRgba.cols, tRgba.rows));
+    cv.resize(tRgba, tGray, new cv.Size(Math.round(tRgba.cols * s), Math.round(tRgba.rows * s)), 0, 0, cv.INTER_AREA);
+    cv.cvtColor(tGray, tGray, cv.COLOR_RGBA2GRAY);
+    tw = tGray.cols; th = tGray.rows;
+    // 2. ORB keypoints + descriptors of the target. ORB copes with rotation and scale but not with strong tilt, so
+    //    also describe vertically squeezed copies (= the lid seen tilted by ~53/63/71°) and map their keypoints
+    //    back to target coordinates ("view synthesis"). All descriptors go into one set.
+    const descs = new cv.MatVector(); tDesc = new cv.Mat();
+    for (const squeeze of [1, 0.6, 0.45, 0.33]) {
+        cv.resize(tGray, view, new cv.Size(tw, Math.round(th * squeeze)), 0, 0, cv.INTER_AREA);
+        const kps = new cv.KeyPointVector(), desc = new cv.Mat();
+        orbTarget.detectAndCompute(view, none, kps, desc);
+        for (let i = 0; i < kps.size(); i++) { const p = kps.get(i).pt; tPts.push([p.x, p.y / squeeze]); }
+        descs.push_back(desc); kps.delete(); desc.delete();
+    }
+    cv.vconcat(descs, tDesc);
+    [orbTarget, tRgba, tGray, view, descs].forEach(m => m.delete());
+    // camera matrix, and the 3D points to draw: the lid outline (z = 0) and a cube (1/3 of the lid wide) standing on it.
+    // Target frame in metres: origin at the lid centre, x right, y up, z out of the lid towards the camera.
+    K = cv.matFromArray(3, 3, cv.CV_64F, [f, 0, W / 2, 0, f, H / 2, 0, 0, 1]); dist = cv.Mat.zeros(5, 1, cv.CV_64F);
+    const a = TARGET_WIDTH / 2, b = a * th / tw, c = a / 3, pts = [[-a, b, 0], [a, b, 0], [a, -b, 0], [-a, -b, 0]];
+    for (const z of [0, 2 * c]) pts.push([-c, c, z], [c, c, z], [c, -c, z], [-c, -c, z]);
+    boxPts = cv.matFromArray(12, 1, cv.CV_64FC3, pts.flat());
+    rgba = new cv.Mat(H, W, cv.CV_8UC4); gray = new cv.Mat(); prevGray = new cv.Mat();
+    rvec = new cv.Mat(); tvec = new cv.Mat(); proj = new cv.Mat();
+    await new Promise(r => VIDEO.readyState >= 2 ? r() : (VIDEO.onloadeddata = r));
+    const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    document.getElementById('play').disabled = false;
+    document.getElementById('info').textContent = '';
+} };
+
+// Fit the target->frame homography with RANSAC and keep only its inliers. False if too few remain.
+function fitHomography(thresh) {
+    const n = ref.length / 2; if (n < 12) return false;
+    const a = cv.matFromArray(n, 1, cv.CV_32FC2, ref), b = cv.matFromArray(n, 1, cv.CV_32FC2, cur), mask = new cv.Mat();
+    const Hm = cv.findHomography(a, b, cv.RANSAC, thresh, mask);
+    const keep = i => !Hm.empty() && mask.data[i];
+    ref = ref.filter((_, k) => keep(k >> 1)); cur = cur.filter((_, k) => keep(k >> 1));
+    [a, b, mask, Hm].forEach(m => m.delete());
+    return ref.length / 2 >= 12;
+}
+
+// 3. DETECT (slow, robust): ORB in the frame, match to the target (Lowe ratio test), homography
+function detect() {
+    const kps = new cv.KeyPointVector(), desc = new cv.Mat(), matches = new cv.DMatchVectorVector();
+    orbFrame.detectAndCompute(gray, none, kps, desc);
+    ref = []; cur = [];
+    if (desc.rows > 0) matcher.knnMatch(desc, tDesc, matches, 2);
+    for (let i = 0; i < matches.size(); i++) {
+        const m = matches.get(i);
+        if (m.size() === 2 && m.get(0).distance < 0.8 * m.get(1).distance) {
+            const p = tPts[m.get(0).trainIdx], q = kps.get(m.get(0).queryIdx).pt;
+            ref.push(p[0], p[1]); cur.push(q.x, q.y);
+        }
+        m.delete();
+    }
+    [kps, desc, matches].forEach(m => m.delete());
+    return fitHomography(5);
+}
+
+// 4. TRACK (fast, smooth): follow the inlier points with pyramidal Lucas-Kanade optical flow, re-fit the homography
+function track() {
+    const n = cur.length / 2, p0 = cv.matFromArray(n, 1, cv.CV_32FC2, cur), p1 = new cv.Mat(), st = new cv.Mat(), err = new cv.Mat();
+    cv.calcOpticalFlowPyrLK(prevGray, gray, p0, p1, st, err, new cv.Size(21, 21), 3);
+    const r2 = [], c2 = [];
+    for (let i = 0; i < n; i++) if (st.data[i]) { r2.push(ref[2 * i], ref[2 * i + 1]); c2.push(p1.data32F[2 * i], p1.data32F[2 * i + 1]); }
+    [p0, p1, st, err].forEach(m => m.delete());
+    ref = r2; cur = c2;
+    return fitHomography(3);
+}
+
+// 5. POSE: target pixels -> metres on the plane (z = 0), then solvePnP (IPPE = the planar solver) on all point pairs
+function pose() {
+    const n = ref.length / 2, m = TARGET_WIDTH / tw, o = [];
+    for (let i = 0; i < n; i++) o.push((ref[2 * i] - tw / 2) * m, -(ref[2 * i + 1] - th / 2) * m, 0);
+    const obj = cv.matFromArray(n, 1, cv.CV_64FC3, o), imgPts = cv.matFromArray(n, 1, cv.CV_64FC2, cur);
+    cv.solvePnP(obj, imgPts, K, dist, rvec, tvec, false, cv.SOLVEPNP_IPPE);
+    obj.delete(); imgPts.delete();
+}
+
+function processFrame() {
+    ctx.drawImage(VIDEO, 0, 0, W, H);
+    rgba.data.set(ctx.getImageData(0, 0, W, H).data);
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+    // track while it works; detect when lost or when LK has lost too many points (keep the track if detection fails)
+    let ok = tracking && track();
+    if (!ok || cur.length / 2 < 30) { const r = ref, c = cur; if (detect()) ok = true; else if (ok) { ref = r; cur = c; } }
+    tracking = ok;
+    if (tracking) {
+        pose();
+        // 6. project the lid outline and the cube with that pose and draw them
+        cv.projectPoints(boxPts, rvec, tvec, K, dist, proj);
+        const p = k => new cv.Point(proj.data64F[2 * k], proj.data64F[2 * k + 1]);
+        for (let k = 0; k < 4; k++) {
+            cv.line(rgba, p(k), p((k + 1) % 4), [0, 255, 0, 255], 2);               // lid outline
+            cv.line(rgba, p(k + 4), p((k + 1) % 4 + 4), [0, 120, 255, 255], 2);     // cube base
+            cv.line(rgba, p(k + 4), p(k + 8), [255, 200, 0, 255], 2);               // cube sides
+            cv.line(rgba, p(k + 8), p((k + 1) % 4 + 8), [255, 60, 60, 255], 2);     // cube top
+        }
+    }
+    gray.copyTo(prevGray);
+    cv.imshow('out', rgba);
+    document.getElementById('info').textContent = tracking ? `tracking ${cur.length / 2} points` : 'searching';
+    if (!VIDEO.paused) requestAnimationFrame(processFrame);
+}
+
+// What the full page adds: Shi-Tomasi re-seeding and forward-backward LK checks, ITERATIVE pose refinement against
+// the IPPE flip ambiguity, an animated three.js model. For the webcam: VIDEO.srcObject = await
+// navigator.mediaDevices.getUserMedia({ video: true }) and use a picture of your own as the target.
+document.getElementById('play').onclick = e => {
+    if (VIDEO.paused) { VIDEO.play(); requestAnimationFrame(processFrame); e.target.textContent = 'Stop'; }
+    else { VIDEO.pause(); e.target.textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

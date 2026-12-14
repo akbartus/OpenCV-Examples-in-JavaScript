@@ -1,64 +1,90 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
+
 <head>
-  <title>Multi Template Matching in OpenCV.js</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Multiple template matching · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 360px; }
+        .row figure img, .row figure canvas { width: 100%; }
+    </style>
 </head>
+
 <body>
-  <div>
-    <p>Template Image:</p>
-    <img id="referenceImage" src="multi1.jpg">
-    <img id="imgToFind" src="multi2.jpg">
-    <canvas id="canvasOutput"></canvas>
-  </div>
-  <script>
-    let opencvjs = document.createElement("script");
-    opencvjs.setAttribute("src", "https://docs.opencv.org/4.8.0/opencv.js");
-    opencvjs.onload = function () {
-      // run the contour detection code
-      cv['onRuntimeInitialized'] = () => {
-        onOpenCvReady();
-      };
-    };
-    document.body.appendChild(opencvjs);
-    
-    function onOpenCvReady() {
-      let src = cv.imread("referenceImage");
-      let templ = cv.imread("imgToFind");
-      let dst = new cv.Mat();
-      let mask = new cv.Mat();
+    <h1>Matching a template several times</h1>
+    <p class="lead">To find <em>every</em> occurrence, keep all positions whose normalised score is above a
+        threshold instead of only the maximum. Neighbouring positions of the same object also pass, so
+        overlapping hits are merged (simple non-maximum suppression).</p>
+    <span id="status">Loading OpenCV.js…</span>
 
-      cv.matchTemplate(src, templ, dst, cv.TM_CCORR_NORMED, mask);
+    <div class="toolbar">
+        <label>Threshold <input type="range" id="thr" min="0.80" max="0.995" step="0.005" value="0.985"> <span id="thrVal">0.985</span></label>
+    </div>
+    <div class="row">
+        <figure><img id="referenceImage" src="multi_stamps.jpg" alt="Image to search"><figcaption>Image</figcaption></figure>
+        <figure style="max-width:100px"><img id="imgToFind" src="multi_stamps_face.jpg" alt="Template"><figcaption>Template</figcaption></figure>
+        <figure><canvas id="canvasOutput"></canvas><figcaption>All matches above the threshold</figcaption></figure>
+    </div>
+    <pre id="info"></pre>
 
-      let color = new cv.Scalar(0, 255, 0, 255);
-
-      var newDst = [];
-      var start = 0;
-      var end = dst.cols;
-
-      for (var i = 0; i < dst.rows; i++) {
-
-        newDst[i] = [];
-        for (var k = 0; k < dst.cols; k++) {
-
-          newDst[i][k] = dst.data32F[start];
-
-          if (newDst[i][k] > 0.97) {
-
-            let maxPoint = {
-              "x": k,
-              "y": i
-            }
-            let point = new cv.Point(k + templ.cols, i + templ.rows);
-            cv.rectangle(src, maxPoint, point, color, 2, cv.LINE_8, 0);
-          }
-          start++;
+    <p class="lead" style="font-size: 0.85em">Sample image: <a href="https://commons.wikimedia.org/wiki/File:Sheet_of_women%27s_suffrage_stamps_in_Missouri,_1914.png">"Sheet of women's suffrage stamps in Missouri, 1914"</a>,
+        author unknown, public domain (published 1914, PD-US-expired), via Wikimedia Commons; resized and converted to JPEG; the template is cut from the same image.</p>
+    <script>
+        const $ = id => document.getElementById(id);
+        // cv.imread(<img>) uses the *displayed* size of the image (CSS may shrink it), so read the
+        // image at its natural size through an off-screen canvas instead.
+        function imreadNatural(im) {
+            const c = document.createElement('canvas');
+            c.width = im.naturalWidth; c.height = im.naturalHeight;
+            c.getContext('2d').drawImage(im, 0, 0);
+            return cv.imread(c);
         }
-        start = end;
-        end = end + dst.cols;
-      }
-      cv.imshow('canvasOutput', src);
-    }
-  </script>
+        // resolves when every <img> on the page has finished loading
+        const imagesLoaded = () => Promise.all([...document.images].map(im => im.complete ? 0 : new Promise(r => im.onload = im.onerror = r)));
+        let src, templ, scores;
+
+        function draw() {
+            const thr = +$('thr').value;
+            $('thrVal').textContent = thr.toFixed(3);
+            const out = src.clone();
+            const data = scores.data32F, cols = scores.cols;
+            // collect candidates above the threshold, best first
+            const hits = [];
+            for (let y = 0; y < scores.rows; y++)
+                for (let x = 0; x < cols; x++)
+                    if (data[y * cols + x] > thr) hits.push({ x, y, s: data[y * cols + x] });
+            hits.sort((a, b) => b.s - a.s);
+            // non-maximum suppression: drop hits closer than half a template to an accepted one
+            const kept = [];
+            for (const h of hits)
+                if (!kept.some(k => Math.abs(k.x - h.x) < templ.cols / 2 && Math.abs(k.y - h.y) < templ.rows / 2)) kept.push(h);
+            for (const k of kept)
+                cv.rectangle(out, new cv.Point(k.x, k.y), new cv.Point(k.x + templ.cols, k.y + templ.rows), [52, 168, 83, 255], 2, cv.LINE_8, 0);
+            cv.imshow('canvasOutput', out);
+            out.delete();
+            $('info').textContent = `${kept.length} matches (${hits.length} positions above ${thr.toFixed(3)})`;
+            window.__debug = { matches: kept.length, positions: hits.length };
+        }
+
+        window.Module = {
+            async onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                await imagesLoaded();
+                src = imreadNatural($('referenceImage'));
+                templ = imreadNatural($('imgToFind'));
+                scores = new cv.Mat();
+                const mask = new cv.Mat();
+                cv.matchTemplate(src, templ, scores, cv.TM_CCORR_NORMED, mask);   // computed once
+                mask.delete();
+                draw();
+                $('thr').addEventListener('input', draw);
+            }
+        };
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

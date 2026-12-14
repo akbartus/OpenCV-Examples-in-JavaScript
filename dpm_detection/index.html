@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Object Detection with Deformable Part Models (DPM) · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        [hidden] { display: none !important; }
+        #view { width: 800px; }
+        .legend span { display: inline-flex; align-items: center; gap: 6px; margin-right: 14px; }
+        .legend i { width: 14px; height: 14px; border-radius: 3px; display: inline-block; }
+        .models label { gap: 6px; }
+        .models i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+        table.res { border-collapse: collapse; font-size: 14px; margin: 8px 0; }
+        table.res td, table.res th { padding: 3px 14px 3px 0; text-align: left; font-weight: 400; }
+        table.res th { color: var(--on-surface-variant); }
+        table.res td.num { text-align: right; font-variant-numeric: tabular-nums; }
+        .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+        .credit { font-size: 13px; color: var(--on-surface-variant); }
+        .card ul { margin: 6px 0; padding-left: 20px; }
+        output { min-width: 3.2em; font-variant-numeric: tabular-nums; color: var(--on-surface); }
+    </style>
+</head>
+<body>
+    <h1>Object Detection with Deformable Part Models (DPM)</h1>
+    <p class="lead">
+        A DPM describes an object class as a coarse whole-object template plus a few finer templates for its parts
+        (head, legs, wheels…) that may shift a little relative to the whole, at a cost. The detector slides these
+        templates over a HOG feature pyramid of the image and reports the windows where the template score minus the
+        deformation cost is high. This page runs OpenCV's contrib <code>dpm</code> cascade detector with the
+        pretrained PASCAL VOC 2007 person, car and bicycle models (and the INRIA pedestrian model) on a photo.
+    </p>
+    <span id="status">Loading OpenCV.js (11 MB)…</span>
+
+    <div class="toolbar">
+        <label>Sample
+            <select id="sample">
+                <option value="0" selected>Pedestrians, Quebec City</option>
+                <option value="1">Cyclist, Quebec City</option>
+                <option value="2">Cars in winter, Quebec City</option>
+                <option value="3">Regent Street, London</option>
+            </select>
+        </label>
+        <button id="btnRun" title="Run all ticked models again">Detect</button>
+        <label>Your photo <input type="file" id="file" accept="image/*"></label>
+        <button id="btnSnap" class="outlined">Snapshot from camera</button>
+        <label title="The photo is scaled so its longer side is at most this many pixels. Time grows with the pixel count.">Max side
+            <select id="maxSide">
+                <option>320</option><option>480</option><option selected>640</option><option>800</option>
+            </select>
+        </label>
+    </div>
+    <div class="toolbar models" id="models"></div>
+    <div class="toolbar">
+        <label title="Show detections whose score is at least this value (the score is the model's raw SVM score; 0 is roughly the model's own decision boundary)">Score threshold
+            <input type="range" id="thresh" min="-1" max="1.5" step="0.05" value="-0.3"><output id="threshVal"></output></label>
+        <label title="Non-maximum suppression per class: of two boxes of the same class that overlap by more than this (intersection over union), keep only the higher-scoring one. 1 = off (OpenCV has already removed boxes that are mostly inside a better one).">NMS overlap (IoU)
+            <input type="range" id="nms" min="0.1" max="1" step="0.05" value="0.3"><output id="nmsVal"></output></label>
+    </div>
+
+    <div class="row">
+        <figure>
+            <canvas id="view" width="640" height="427"></canvas>
+            <figcaption class="legend" id="legend"></figcaption>
+            <span class="credit" id="credit"></span>
+        </figure>
+    </div>
+    <pre id="info"></pre>
+    <div id="results"></div>
+
+    <div class="card">
+        <h3>How it works</h3>
+        <ul>
+            <li><b>HOG pyramid:</b> the image is scaled down step by step (10 scales per octave) and each scale is cut into
+                8×8-pixel cells. Every cell gets a 31-number histogram of gradient orientations (HOG, the variant of Felzenszwalb et al.),
+                so the detector looks at edge directions, not colours.</li>
+            <li><b>Root filter:</b> a linear template over HOG cells for the whole object at a coarse scale. Its dot product with the
+                features at a position is the "whole object" evidence there.</li>
+            <li><b>Part filters:</b> each model has 8 part templates at twice the resolution of the root (one pyramid octave finer).
+                A part has a preferred position relative to the root; moving it by (dx, dy) costs
+                <i>a·dx + b·dx² + c·dy + d·dy²</i>. The score of a window is the root score plus, for every part, the best
+                part score minus its deformation cost, plus a bias. In training the part positions (and the component, below) are not
+                labelled: they are latent variables, chosen by the model itself (latent SVM).</li>
+            <li><b>Components:</b> every VOC model is a mixture of 6 components (3 aspect ratios × mirrored), so a side view and a
+                front view of a car are scored by different templates; the box comes from the best component.</li>
+            <li><b>Cascade:</b> the models here are star-cascade versions: parts are evaluated one by one and a window is
+                dropped as soon as its partial score falls below a learned threshold, with PCA-reduced features for the early stages.
+                This is what makes it usable in a browser at all: for a 640×430 photo about 1-2 s for the VOC person model and
+                0.1-1 s for the others (single thread, in a Web Worker so the page stays responsive).</li>
+            <li><b>Output:</b> <code>DPMJS.detect</code> returns one row per detection, <code>[x, y, w, h, score, class]</code>, after OpenCV's
+                own suppression of boxes that lie mostly inside a better one. This page then applies the score threshold and an
+                IoU-based NMS per class in JavaScript, so both sliders work without running the detector again.
+                Scores are raw SVM margins: each model has its own scale, so a car at 0.2 and a person at 0.2 are not equally certain.</li>
+            <li><b>Limits:</b> the smallest object it finds is roughly the size of the root filter at the finest pyramid level
+                (about 40–80 px tall, depending on the model); small or heavily occluded objects are missed. Use a larger
+                Max side for small objects (slower), a smaller one for speed.</li>
+        </ul>
+        <p>Paper: P. F. Felzenszwalb, R. B. Girshick, D. McAllester, D. Ramanan,
+            <a href="https://doi.org/10.1109/TPAMI.2009.167">"Object Detection with Discriminatively Trained Part-Based Models"</a>,
+            IEEE TPAMI 32(9), 2010. Cascade: P. F. Felzenszwalb, R. B. Girshick, D. McAllester,
+            <a href="https://doi.org/10.1109/CVPR.2010.5539906">"Cascade Object Detection with Deformable Part Models"</a>, CVPR 2010.</p>
+    </div>
+
+    <p class="credit">DPM models <code>person.xml</code>, <code>car.xml</code>, <code>bicycle.xml</code> (PASCAL VOC 2007) and
+        <code>inriaperson.xml</code> (INRIA Person): pretrained models of <a href="https://github.com/rbgirshick/voc-dpm">voc-release5</a>
+        by P. Felzenszwalb, R. Girshick, D. McAllester and D. Ramanan, MIT licence; converted to OpenCV cascade XML by the OpenCV project
+        (<a href="https://github.com/opencv/opencv_extra">opencv_extra</a> <code>testdata/cv/dpm/VOC2007_Cascade</code>), unchanged.</p>
+    <p class="credit">Sample photos, via Wikimedia Commons, each resized to 800 px wide:
+        <a href="https://commons.wikimedia.org/wiki/File:Pedestrians_crossing_rue_Dalhousie,_Quebec_City_01.jpg">"Pedestrians crossing rue Dalhousie, Quebec City 01"</a>,
+        <a href="https://commons.wikimedia.org/wiki/File:Cyclist_crossing_a_street,_Quebec_City.jpg">"Cyclist crossing a street, Quebec City"</a> and
+        <a href="https://commons.wikimedia.org/wiki/File:Avenue_Honor%C3%A9-Mercier_in_winter,_Quebec_City.jpg">"Avenue Honoré-Mercier in winter, Quebec City"</a>
+        by Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0 1.0</a>;
+        <a href="https://commons.wikimedia.org/wiki/File:People_walking_at_Regent_Street_on_a_car-free_day,_London,_United_Kingdom_julesvernex2.jpg">"People walking at Regent Street on a car-free day, London, United Kingdom"</a>
+        by Jules Verne Times Two (User:Julesvernex2), <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>;
+        this resized copy is shared under CC BY-SA 4.0. It shows identifiable people in a public street; no endorsement is implied.</p>
+    <p class="credit">OpenCV.js: custom build of OpenCV 4.10.0 + opencv_contrib (<code>dpm</code> module, Itseez, BSD-3 / Apache-2.0), see <code>custom_opencv_build/</code>.</p>
+
+    <!-- The detector runs in a Web Worker built from this script (it loads the same opencv_rapid.js with importScripts). -->
+    <script type="text/plain" id="workerSrc">
+    let cv = null, img = null;
+    const models = {};                             // model key -> { label, xml, minSize }
+    // A DPMJS keeps its feature pyramid and filter responses (hundreds of MB for a 0.4 MP photo) until it is deleted,
+    // and the WASM heap of this build is capped at 1 GB. So every detection builds a fresh DPMJS with one model
+    // (~20-90 ms) and deletes it afterwards; keeping one detector per model aborts at the second model.
+    onmessage = async ({ data: m }) => {
+        const reply = (r, transfer) => postMessage(Object.assign({ id: m.id }, r), transfer || []);
+        try {
+            if (m.type === 'init') {
+                importScripts(m.opencvUrl);
+                cv = await self.cv;                    // the custom build exports a Promise: wait for the WASM runtime
+                reply({ ok: true });
+            } else if (m.type === 'model') {           // fetch the WHOLE xml first: a truncated file would abort the runtime
+                const t0 = performance.now();
+                const r = await fetch(m.url);
+                if (!r.ok) throw new Error(`${m.url}: HTTP ${r.status}`);
+                const xml = await r.text();
+                if (!/<\/opencv_storage>\s*$/.test(xml)) throw new Error(`${m.url} is incomplete`);
+                const d = new cv.DPMJS();                  // check the model once (addModel returns false for other xml)
+                const ok = d.addModel(m.label, xml), minSize = d.minImageSize();
+                d.delete();
+                if (!ok) throw new Error(`${m.url} is not a DPM cascade model`);
+                models[m.key] = { label: m.label, xml, minSize };
+                reply({ ok: true, loadMs: performance.now() - t0, minSize });
+            } else if (m.type === 'image') {           // ImageData (RGBA) -> Mat, kept for the detect calls that follow
+                if (img) img.delete();
+                img = cv.matFromImageData(m.image);
+                reply({ ok: true });
+            } else if (m.type === 'detect') {
+                const md = models[m.key];
+                if (!md || !img || img.empty() || Math.min(img.rows, img.cols) < md.minSize) { reply({ ok: true, boxes: [], ms: 0, buildMs: 0, tooSmall: true }); return; }
+                const tb = performance.now();
+                const d = new cv.DPMJS();
+                d.addModel(md.label, md.xml); d.build();
+                const t0 = performance.now();
+                const det = d.detect(img);             // CV_32F, N x 6: x, y, w, h, score, classIdx (best first)
+                const ms = performance.now() - t0, buildMs = t0 - tb;
+                d.delete();                            // frees the pyramid and responses
+                const boxes = [];
+                for (let i = 0; i < det.rows; i++) {
+                    const r = det.data32F.subarray(i * 6, i * 6 + 6);
+                    boxes.push({ x: r[0], y: r[1], w: r[2], h: r[3], score: r[4] });
+                }
+                det.delete();
+                reply({ ok: true, boxes, ms, buildMs });
+            }
+        } catch (e) { reply({ ok: false, error: (e && e.message) || String(e) }); }
+    };
+    </script>
+
+    <script>
+    /* ------------------------------------------------------------------------------------------------
+     * Pipeline
+     *   1. photo (sample, upload or one camera frame) -> scaled so its longer side is <= "Max side" -> ImageData
+     *   2. Web Worker: importScripts(opencv_rapid.js), cv = await cv; one cv.DPMJS per model:
+     *      fetch the whole XML -> addModel(label, xmlText) -> build()
+     *   3. per checked model: dpm.detect(rgbaMat) -> rows [x, y, w, h, score, classIdx], timed with performance.now
+     *   4. main thread: score threshold + per-class IoU NMS in JavaScript (no re-run), boxes clipped to the image,
+     *      drawn with canvas 2D; results table
+     * Results are cached per model for the current photo and size, so ticking a model only runs that model.
+     * ------------------------------------------------------------------------------------------------ */
+    const $ = id => document.getElementById(id);
+    const OPENCV_URL = new URL('../rapid_3d_tracking/opencv_rapid.js', location.href).href;
+    const MAX_PIXELS = 480000;   // 800x600; at ~0.55 MP a single VOC model already exceeds the 1 GB WASM heap
+
+    const MODELS = [
+        { key: 'person',  file: 'person.xml',      label: 'person',     name: 'Person (VOC 2007)',     kb: 767, color: '#e8175d', on: true },
+        { key: 'inria',   file: 'inriaperson.xml', label: 'pedestrian', name: 'Pedestrian (INRIA)',    kb: 271, color: '#ff9100', on: false },
+        { key: 'car',     file: 'car.xml',         label: 'car',        name: 'Car (VOC 2007)',        kb: 741, color: '#2979ff', on: true },
+        { key: 'bicycle', file: 'bicycle.xml',     label: 'bicycle',    name: 'Bicycle (VOC 2007)',    kb: 808, color: '#00c853', on: true },
+    ];
+    const WIKI = 'https://commons.wikimedia.org/wiki/File:';
+    const CC0 = '<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0 1.0</a>';
+    const SAMPLES = [
+        { file: 'pedestrians_dalhousie.jpg', credit: `Photo: <a href="${WIKI}Pedestrians_crossing_rue_Dalhousie,_Quebec_City_01.jpg">"Pedestrians crossing rue Dalhousie, Quebec City 01"</a> by Wilfredo Rodríguez (Wilfredor), ${CC0}, via Wikimedia Commons; resized.` },
+        { file: 'cyclist_quebec.jpg', credit: `Photo: <a href="${WIKI}Cyclist_crossing_a_street,_Quebec_City.jpg">"Cyclist crossing a street, Quebec City"</a> by Wilfredo Rodríguez (Wilfredor), ${CC0}, via Wikimedia Commons; resized.` },
+        { file: 'cars_honore_mercier.jpg', credit: `Photo: <a href="${WIKI}Avenue_Honor%C3%A9-Mercier_in_winter,_Quebec_City.jpg">"Avenue Honoré-Mercier in winter, Quebec City"</a> by Wilfredo Rodríguez (Wilfredor), ${CC0}, via Wikimedia Commons; resized.` },
+        { file: 'regent_street.jpg', credit: `Photo: <a href="${WIKI}People_walking_at_Regent_Street_on_a_car-free_day,_London,_United_Kingdom_julesvernex2.jpg">"People walking at Regent Street on a car-free day, London, United Kingdom"</a> by Jules Verne Times Two (User:Julesvernex2), <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>, via Wikimedia Commons; resized, this copy shared under CC BY-SA 4.0.` },
+    ];
+
+    const S = {
+        source: null,        // full-size canvas of the current photo
+        name: '',
+        work: document.createElement('canvas'),   // the scaled copy the detector sees
+        results: {},         // model key -> { boxes, ms } for the current photo and size
+        models: {},          // model key -> { minSize, loadMs, buildMs } once loaded in the worker
+        running: false, pending: false, ready: false,
+    };
+
+    // ---------- worker RPC ----------
+    let worker = null, nextId = 1;
+    const waiting = new Map();
+    function startWorker() {
+        const blob = new Blob([$('workerSrc').textContent], { type: 'text/javascript' });
+        worker = new Worker(URL.createObjectURL(blob));
+        worker.onmessage = ({ data }) => {
+            const w = waiting.get(data.id); if (!w) return;
+            waiting.delete(data.id);
+            if (!data.ok && /Aborted/.test(data.error)) killWorker();
+            data.ok ? w.ok(data) : w.fail(new Error(data.error));
+        };
+        worker.onerror = e => { e.preventDefault(); killWorker(e.message); };
+    }
+    // a failed OpenCV assert (or a full heap) aborts the WASM runtime: the worker is then unusable, start a fresh one next time
+    function killWorker(message) {
+        for (const w of waiting.values()) w.fail(new Error(message || 'the detector stopped'));
+        waiting.clear();
+        if (worker) worker.terminate();
+        worker = null; S.ready = false; S.models = {};
+    }
+    function call(msg, transfer) {
+        return new Promise((ok, fail) => {
+            const id = nextId++;
+            waiting.set(id, { ok, fail });
+            worker.postMessage(Object.assign({ id }, msg), transfer || []);
+        });
+    }
+    async function ensureWorker() {
+        if (S.ready) return;
+        startWorker();
+        $('status').textContent = 'Loading OpenCV.js (11 MB)…';
+        await call({ type: 'init', opencvUrl: OPENCV_URL });
+        S.ready = true; S.imageSent = false;
+    }
+
+    // ---------- images ----------
+    const loadImage = src => new Promise((ok, fail) => {    // onload, not decode(): decode() can stall in a hidden tab
+        const im = new Image(); im.onload = () => ok(im); im.onerror = () => fail(new Error('cannot load ' + src)); im.src = src;
+    });
+    function toCanvas(src, w, h) {
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        c.getContext('2d').drawImage(src, 0, 0, w, h); return c;
+    }
+    function setSource(canvas, name, creditHtml) {
+        S.source = canvas; S.name = name;
+        $('credit').innerHTML = creditHtml || '';
+        $('credit').hidden = !creditHtml;
+        rescale();
+    }
+    function rescale() {
+        if (!S.source) return;
+        const max = +$('maxSide').value, sw = S.source.width, sh = S.source.height;
+        // also cap the pixel count: DPM needs ~1.5 KB of heap per pixel and the WASM heap is limited to 1 GB
+        const k = Math.min(1, max / Math.max(sw, sh), Math.sqrt(MAX_PIXELS / (sw * sh)));
+        S.work.width = Math.round(sw * k); S.work.height = Math.round(sh * k);
+        const ctx = S.work.getContext('2d', { willReadFrequently: true });   // read back once per photo (getImageData)
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(S.source, 0, 0, S.work.width, S.work.height);
+        S.results = {}; S.imageSent = false;
+        render();
+        run();
+    }
+    async function loadSample(i) {
+        const s = SAMPLES[i];
+        const im = await loadImage(s.file);
+        setSource(toCanvas(im, im.naturalWidth, im.naturalHeight), s.file, s.credit);
+    }
+    async function loadFile(file) {
+        const url = URL.createObjectURL(file);
+        try {
+            const im = await loadImage(url);
+            setSource(toCanvas(im, im.naturalWidth, im.naturalHeight), file.name, '');
+        } catch (e) { $('info').textContent = 'Could not read this file as an image.'; }
+        finally { URL.revokeObjectURL(url); }
+    }
+    async function snapshot() {
+        const btn = $('btnSnap');
+        btn.disabled = true; btn.textContent = 'Opening camera…';
+        let stream = null;
+        try {
+            stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+            const v = document.createElement('video');
+            v.muted = true; v.playsInline = true; v.srcObject = stream;
+            await new Promise((ok, fail) => { v.onloadeddata = ok; v.onerror = fail; v.play().catch(fail); });
+            await new Promise(r => setTimeout(r, 600));              // let auto exposure settle
+            setSource(toCanvas(v, v.videoWidth, v.videoHeight), 'camera snapshot', '');
+        } catch (e) {
+            $('info').textContent = 'Camera not available: ' + (e.message || e.name);
+        } finally {
+            if (stream) stream.getTracks().forEach(t => t.stop());   // one frame only: turn the camera off again
+            btn.textContent = 'Snapshot from camera';
+            btn.disabled = S.running;
+        }
+    }
+
+    // ---------- detection ----------
+    const checked = () => MODELS.filter(m => $('m_' + m.key).checked);
+    function setBusy(b) {
+        S.running = b;
+        for (const id of ['sample', 'file', 'btnSnap', 'maxSide', 'btnRun']) $(id).disabled = b;
+        MODELS.forEach(m => $('m_' + m.key).disabled = b);
+        $('btnRun').textContent = b ? 'Detecting…' : 'Detect';
+    }
+    async function run() {
+        if (!S.source) return;
+        if (S.running) { S.pending = true; return; }    // settings changed while running: run again afterwards
+        const todo = checked().filter(m => !S.results[m.key]);
+        if (!todo.length) { render(); return; }
+        setBusy(true);
+        const prepare = async () => {                   // worker, models and image, (re)sent as needed
+            await ensureWorker();
+            for (const m of todo) {
+                if (!S.models[m.key]) {
+                    $('status').textContent = `Loading model ${m.file} (${m.kb} KB)…`;
+                    S.models[m.key] = await call({ type: 'model', key: m.key, label: m.label, url: new URL(m.file, location.href).href });
+                }
+            }
+            if (!S.imageSent) {
+                const id = S.work.getContext('2d').getImageData(0, 0, S.work.width, S.work.height);
+                await call({ type: 'image', image: id }, [id.data.buffer]);
+                S.imageSent = true;
+            }
+        };
+        try {
+            await prepare();
+            for (let i = 0; i < todo.length; i++) {
+                const m = todo[i];
+                $('status').textContent = `Detecting ${m.label} (${i + 1} / ${todo.length}) on ${S.work.width}×${S.work.height}…`;
+                let r;
+                try { r = await call({ type: 'detect', key: m.key }); }
+                catch (e) {                                 // runtime aborted (heap full?): a fresh worker has an empty heap, try once more
+                    if (worker) throw e;
+                    await prepare();
+                    $('status').textContent = `Detecting ${m.label} (${i + 1} / ${todo.length}, restarted) on ${S.work.width}×${S.work.height}…`;
+                    r = await call({ type: 'detect', key: m.key });
+                }
+                S.results[m.key] = { boxes: r.boxes, ms: r.ms, buildMs: r.buildMs, tooSmall: r.tooSmall };
+                render();                                   // show each model's boxes as soon as they are there
+            }
+            $('status').textContent = 'Detection done · OpenCV.js is ready';
+        } catch (e) {
+            $('status').textContent = 'Error: ' + e.message;
+            $('info').textContent = 'The detector failed: ' + e.message + (worker ? '' :
+                '\nThe OpenCV runtime stopped (most likely out of memory). It restarts on the next run; a smaller Max side helps.');
+        } finally {
+            setBusy(false);
+        }
+        if (S.pending) { S.pending = false; run(); }
+    }
+
+    // ---------- filtering (no re-run) ----------
+    function iou(a, b) {
+        const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y);
+        const x2 = Math.min(a.x + a.w, b.x + b.w), y2 = Math.min(a.y + a.h, b.y + b.h);
+        const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+        return inter / (a.w * a.h + b.w * b.h - inter);
+    }
+    function filtered(boxes, thresh, overlap) {      // boxes come sorted by score, best first
+        const keep = [];
+        for (const b of boxes) {
+            if (b.score < thresh) break;
+            if (overlap < 1 && keep.some(k => iou(k, b) > overlap)) continue;
+            keep.push(b);
+        }
+        return keep;
+    }
+
+    // ---------- drawing ----------
+    function render() {
+        const view = $('view'), W = S.work.width, H = S.work.height;
+        if (!W) return;
+        if (view.width !== W || view.height !== H) { view.width = W; view.height = H; }
+        const ctx = view.getContext('2d');
+        ctx.drawImage(S.work, 0, 0);
+        const thresh = +$('thresh').value, overlap = +$('nms').value;
+        const lw = Math.max(2, Math.round(Math.max(W, H) / 320)), font = Math.max(12, Math.round(Math.max(W, H) / 48));
+        const rows = [], timing = [];
+        for (const m of checked()) {
+            const r = S.results[m.key];
+            if (!r) continue;
+            const keep = filtered(r.boxes, thresh, overlap);
+            timing.push(`${m.label}: ${r.tooSmall ? `image too small (shorter side < ${(S.models[m.key] || {}).minSize || 76} px)` : `detect ${r.ms.toFixed(0)} ms (+ ${r.buildMs.toFixed(0)} ms model setup)`}, ${r.boxes.length} raw → ${keep.length} shown`);
+            for (const b of keep) rows.push({ m, b });
+        }
+        // draw low scores first so the best boxes end up on top
+        rows.sort((p, q) => p.b.score - q.b.score);
+        ctx.font = `500 ${font}px Roboto, system-ui, sans-serif`; ctx.textBaseline = 'top';
+        for (const { m, b } of rows) {
+            // boxes may extend past the border (negative x/y): clip for drawing
+            const x0 = Math.max(0, b.x), y0 = Math.max(0, b.y), x1 = Math.min(W, b.x + b.w), y1 = Math.min(H, b.y + b.h);
+            ctx.strokeStyle = m.color; ctx.lineWidth = lw;
+            ctx.strokeRect(x0 + lw / 2, y0 + lw / 2, x1 - x0 - lw, y1 - y0 - lw);
+            const text = `${m.label} ${b.score.toFixed(2)}`, tw = ctx.measureText(text).width + 8, th = font + 6;
+            const ty = y0 - th >= 0 ? y0 - th : y0, tx = Math.min(x0, W - tw);
+            ctx.fillStyle = m.color; ctx.fillRect(tx, ty, tw, th);
+            ctx.fillStyle = '#fff'; ctx.fillText(text, tx + 4, ty + 3);
+        }
+        $('legend').innerHTML = checked().map(m => `<span><i style="background:${m.color}"></i>${m.name}</span>`).join('');
+        const done = checked().filter(m => S.results[m.key]).length;
+        $('info').textContent = S.name ? `${S.name}, detector input ${W}×${H} (${(W * H / 1e6).toFixed(2)} MP` +
+            (Math.max(W, H) < Math.min(+$('maxSide').value, Math.max(S.source.width, S.source.height)) - 1 ? ', reduced to stay within the memory limit' : '') + ')' +
+            (timing.length ? '\n' + timing.join('\n') : '') + (done < checked().length && !S.running ? '\nPress Detect to run the newly ticked models.' : '') : '';
+        // results table, best score first
+        rows.reverse();
+        $('results').innerHTML = rows.length ? `<table class="res"><tr><th>#</th><th>Class</th><th>Score</th><th>x</th><th>y</th><th>w</th><th>h</th></tr>` +
+            rows.map(({ m, b }, i) => `<tr><td>${i + 1}</td><td><span class="swatch" style="background:${m.color}"></span>${m.label}</td>` +
+                `<td class="num">${b.score.toFixed(3)}</td><td class="num">${Math.round(b.x)}</td><td class="num">${Math.round(b.y)}</td>` +
+                `<td class="num">${Math.round(b.w)}</td><td class="num">${Math.round(b.h)}</td></tr>`).join('') + '</table>'
+            : (done ? '<p>No detection above the score threshold.</p>' : '');
+    }
+    function showSliders() {
+        $('threshVal').textContent = (+$('thresh').value).toFixed(2);
+        $('nmsVal').textContent = +$('nms').value >= 1 ? 'off' : (+$('nms').value).toFixed(2);
+    }
+
+    // ---------- UI ----------
+    (async () => {
+        $('models').innerHTML = '<span>Models</span>' + MODELS.map(m =>
+            `<label title="${m.file}, ${m.kb} KB"><input type="checkbox" id="m_${m.key}"${m.on ? ' checked' : ''}><i style="background:${m.color}"></i>${m.name}</label>`).join('');
+        MODELS.forEach(m => $('m_' + m.key).onchange = run);
+        $('sample').onchange = () => loadSample(+$('sample').value);
+        $('file').onchange = e => { if (e.target.files[0]) loadFile(e.target.files[0]); e.target.value = ''; };
+        $('btnSnap').onclick = snapshot;
+        $('maxSide').onchange = rescale;
+        $('btnRun').onclick = () => { S.results = {}; run(); };    // run all ticked models again (fresh timing)
+        $('thresh').oninput = () => { showSliders(); render(); };
+        $('nms').oninput = () => { showSliders(); render(); };
+        showSliders();
+        window.__debug = { S, run, loadSample, filtered };
+        try {
+            setBusy(true);
+            await ensureWorker();
+            $('status').textContent = 'OpenCV.js is ready';
+        } catch (e) {
+            $('status').textContent = 'Could not start the detector: ' + e.message;
+        } finally { setBusy(false); }
+        await loadSample(0);
+    })();
+    </script>
+</body>
+</html>

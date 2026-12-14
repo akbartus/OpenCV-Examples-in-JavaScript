@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html>
+<!-- Document scanner with draggable corners, minimal version. Needs scan_letter.jpg next to this file. -->
+<head><meta charset="utf-8"><title>Document scanner (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 48%; border: 1px solid #ccc; }       /* photo and scan side by side */
+    button { padding: 6px 16px; font-size: 14px; }
+    #photo { cursor: crosshair; touch-action: none; }   /* drag corners without scrolling on touch screens */
+</style>
+</head>
+<body>
+<p>Drag a corner of the blue outline to correct the detection.</p>
+<img id="img" src="scan_letter.jpg" hidden>
+<canvas id="photo"></canvas> <canvas id="scan"></canvas>
+
+<script>
+let src, corners;   // full-resolution RGBA photo, and the page corners [[x, y] x 4] in TL, TR, BR, BL order
+
+function detectPage() {
+    // 1. work on a ~500 px copy (faster, less noise): gray, blur, Canny, dilate to close gaps in the outline
+    const s = Math.min(1, 500 / Math.max(src.cols, src.rows));
+    const small = new cv.Mat(), edges = new cv.Mat(), kernel = cv.Mat.ones(3, 3, cv.CV_8U);
+    cv.resize(src, small, new cv.Size(0, 0), s, s, cv.INTER_AREA);
+    cv.cvtColor(small, edges, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(edges, edges, new cv.Size(5, 5), 0);
+    cv.Canny(edges, edges, 50, 150);
+    cv.dilate(edges, edges, kernel);
+    // 2. the largest contour (>= 15% of the image) whose convex hull simplifies to 4 corners is the page
+    const contours = new cv.MatVector(), hierarchy = new cv.Mat();
+    cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+    let best = null, bestArea = 0.15 * small.cols * small.rows;
+    for (let i = 0; i < contours.size(); i++) {
+        const c = contours.get(i), area = cv.contourArea(c);
+        if (area > bestArea) {
+            const hull = new cv.Mat(), approx = new cv.Mat();
+            cv.convexHull(c, hull);
+            cv.approxPolyDP(hull, approx, 0.02 * cv.arcLength(hull, true), true);
+            if (approx.rows === 4) { bestArea = area; best = [0, 1, 2, 3].map(k => [approx.data32S[2 * k] / s, approx.data32S[2 * k + 1] / s]); }
+            hull.delete(); approx.delete();
+        }
+        c.delete();
+    }
+    [small, edges, kernel, contours, hierarchy].forEach(m => m.delete());
+    if (!best) { const w = src.cols, h = src.rows; return [[0.1 * w, 0.1 * h], [0.9 * w, 0.1 * h], [0.9 * w, 0.9 * h], [0.1 * w, 0.9 * h]]; }
+    // 3. order TL, TR, BR, BL: smallest x+y, smallest y-x, largest x+y, largest y-x
+    const bySum = [...best].sort((a, b) => a[0] + a[1] - b[0] - b[1]), byDiff = [...best].sort((a, b) => a[1] - a[0] - b[1] + b[0]);
+    return [bySum[0], byDiff[0], bySum[3], byDiff[3]];
+}
+
+function render() {
+    // 4. draw the outline on a copy of the photo
+    const view = src.clone();
+    for (let i = 0; i < 4; i++) cv.line(view, new cv.Point(...corners[i]), new cv.Point(...corners[(i + 1) % 4]), [0, 120, 255, 255], 6);
+    cv.imshow('photo', view);
+    view.delete();
+    // 5. output size from the longest opposite edges, then the perspective warp
+    const [tl, tr, br, bl] = corners, d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+    const w = Math.round(Math.max(d(tl, tr), d(bl, br))), h = Math.round(Math.max(d(tl, bl), d(tr, br)));
+    const from = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flat());
+    const to = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, h, 0, h]);
+    const M = cv.getPerspectiveTransform(from, to), out = new cv.Mat();
+    cv.warpPerspective(src, out, M, new cv.Size(w, h), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+    // 6. "photocopy" look: grayscale + adaptive threshold (block size scales with the page)
+    cv.cvtColor(out, out, cv.COLOR_RGBA2GRAY);
+    cv.adaptiveThreshold(out, out, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, Math.max(15, Math.round(Math.min(w, h) / 30) | 1), 10);
+    cv.imshow('scan', out);
+    [from, to, M, out].forEach(m => m.delete());
+}
+
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));   // wait for the image
+    src = cv.imread('img');
+    corners = detectPage();
+    render();
+} };
+
+// 7. corner editing: canvas pixels -> image pixels (the canvas is CSS-scaled), move the nearest corner
+const photo = document.getElementById('photo');
+let dragging = -1;
+const toImage = e => { const b = photo.getBoundingClientRect(); return [(e.clientX - b.left) * photo.width / b.width, (e.clientY - b.top) * photo.height / b.height]; };
+photo.onpointerdown = e => {
+    const p = toImage(e), dist = corners.map(c => Math.hypot(c[0] - p[0], c[1] - p[1]));
+    dragging = Math.min(...dist) < photo.width / 10 ? dist.indexOf(Math.min(...dist)) : -1;
+    if (dragging >= 0) photo.setPointerCapture(e.pointerId);
+};
+photo.onpointermove = e => { if (dragging >= 0) { corners[dragging] = toImage(e); render(); } };
+photo.onpointerup = () => { dragging = -1; };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

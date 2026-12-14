@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html>
+<!-- ArUco marker pose + 3D cube overlay, minimal version. Needs aruco_5x5_sheet.mp4 next to this file (or change VIDEO). -->
+<head><meta charset="utf-8"><title>ArUco marker pose (barebones)</title>
+<style>
+    body { font-family: sans-serif; margin: 16px; }
+    button { padding: 6px 16px; margin-bottom: 8px; }
+    canvas { display: block; max-width: 100%; }
+</style>
+</head>
+<body>
+<button id="play" disabled>Play</button>
+<canvas id="out"></canvas>
+<video id="video" src="aruco_5x5_sheet.mp4" muted playsinline loop style="display:none"></video>
+
+<script>
+const VIDEO = document.getElementById('video');
+const L = 0.03;          // printed marker side in metres (estimated for the sample clip)
+const FOV = 55;          // horizontal field of view in degrees (no calibration: an estimate)
+let W, H, K, dist, objPts, cubePts, detector, rgba, rgb, ids, imgPts, proj, corners, rejected, rvec, tvec, ctx;
+
+var Module = { onRuntimeInitialized: async () => {
+    await new Promise(r => VIDEO.readyState >= 2 ? r() : (VIDEO.onloadeddata = r));
+    W = VIDEO.videoWidth; H = VIDEO.videoHeight;
+    // 1. camera intrinsics: focal length from the FOV, principal point at the image centre, no lens distortion
+    const f = (W / 2) / Math.tan(FOV * Math.PI / 360);
+    K = cv.matFromArray(3, 3, cv.CV_64F, [f, 0, W / 2, 0, f, H / 2, 0, 0, 1]);
+    dist = cv.Mat.zeros(5, 1, cv.CV_64F);
+    // 2. the marker's 3D corners (centre = origin, x right, y up, z towards the camera), in ArUco's corner
+    //    order, which is the order SOLVEPNP_IPPE_SQUARE expects
+    objPts = cv.matFromArray(4, 1, cv.CV_64FC3, [-L/2, L/2, 0,  L/2, L/2, 0,  L/2, -L/2, 0,  -L/2, -L/2, 0]);
+    // the 8 corners of a cube standing on the marker: the base is the marker, the top is L above it
+    cubePts = cv.matFromArray(8, 1, cv.CV_64FC3, [-L/2, L/2, 0,  L/2, L/2, 0,  L/2, -L/2, 0,  -L/2, -L/2, 0,
+        -L/2, L/2, L,  L/2, L/2, L,  L/2, -L/2, L,  -L/2, -L/2, L]);
+    // 3. the detector for the dictionary the markers were printed from
+    detector = new cv.aruco_ArucoDetector(cv.getPredefinedDictionary(cv.DICT_5X5_100),
+        new cv.aruco_DetectorParameters(), new cv.aruco_RefineParameters(10, 3, true));
+    // Mats reused every frame (allocate once, never inside the loop)
+    rgba = new cv.Mat(H, W, cv.CV_8UC4); rgb = new cv.Mat(); ids = new cv.Mat(); imgPts = new cv.Mat(); proj = new cv.Mat();
+    corners = new cv.MatVector(); rejected = new cv.MatVector(); rvec = new cv.Mat(); tvec = new cv.Mat();
+    const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    document.getElementById('play').disabled = false;
+} };
+
+function processFrame() {
+    ctx.drawImage(VIDEO, 0, 0, W, H);
+    rgba.data.set(ctx.getImageData(0, 0, W, H).data);
+    cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
+    // 4. find the markers: one 1x4 corner Mat per marker in `corners`, their ids in `ids`
+    detector.detectMarkers(rgb, corners, ids, rejected);
+    cv.drawDetectedMarkers(rgb, corners, ids);
+    for (let i = 0; i < ids.rows; i++) {
+        // 5. pose of each marker: solvePnP finds rvec/tvec that project objPts onto its four image corners
+        const c = corners.get(i); c.convertTo(imgPts, cv.CV_64FC2); c.delete();   // get() returns a new Mat: delete it
+        cv.solvePnP(objPts, imgPts, K, dist, rvec, tvec, false, cv.SOLVEPNP_IPPE_SQUARE);
+        // 6. project the cube's 3D corners into the image with that pose and draw its 12 edges
+        cv.projectPoints(cubePts, rvec, tvec, K, dist, proj);
+        const p = k => new cv.Point(proj.data64F[2 * k], proj.data64F[2 * k + 1]);
+        for (let k = 0; k < 4; k++) {
+            cv.line(rgb, p(k), p((k + 1) % 4), [0, 120, 255, 255], 2);            // base (on the marker)
+            cv.line(rgb, p(k), p(k + 4), [255, 200, 0, 255], 2);                  // vertical edges
+            cv.line(rgb, p(k + 4), p((k + 1) % 4 + 4), [255, 60, 60, 255], 2);    // top
+        }
+        cv.drawFrameAxes(rgb, K, dist, rvec, tvec, L / 2, 2);                // x red, y green, z blue
+    }
+    cv.imshow('out', rgb);
+    if (!VIDEO.paused) requestAnimationFrame(processFrame);
+}
+
+// For the webcam: VIDEO.srcObject = await navigator.mediaDevices.getUserMedia({ video: true }), print a
+// DICT_5X5_100 marker, and set L to its measured side and FOV to your camera's.
+document.getElementById('play').onclick = e => {
+    if (VIDEO.paused) { VIDEO.play(); requestAnimationFrame(processFrame); e.target.textContent = 'Stop'; }
+    else { VIDEO.pause(); e.target.textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

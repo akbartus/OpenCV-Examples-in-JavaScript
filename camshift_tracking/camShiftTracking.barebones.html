@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html>
+<!-- CamShift colour tracking, minimal version. Needs pendulum_ball.mp4 next to this file
+     ("Blocked pendulum slow motion" by MikeRun, CC BY-SA 4.0, https://commons.wikimedia.org/wiki/File:Blocked-pendulum-slow-motion.webm). -->
+<head>
+<meta charset="utf-8">
+<title>CamShift tracking (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    button { padding: 6px 18px; font-size: 15px; cursor: pointer; }
+    canvas { display: block; max-width: 100%; margin-top: 8px; }
+    pre { font-size: 14px; }
+</style>
+</head>
+<body>
+<button id="play" disabled>Play</button>
+<canvas id="out"></canvas>
+<video id="video" src="pendulum_ball.mp4" muted playsinline loop style="display:none"></video>
+<!-- Webcam instead: VIDEO.srcObject = await navigator.mediaDevices.getUserMedia({ video: true }); VIDEO.play();
+     and set BOX to where the object is in the first frame. -->
+
+<script>
+const VIDEO = document.getElementById('video');
+const BOX = { x: 433, y: 353, width: 40, height: 38 };     // the yellow ball in the first frame of pendulum_ball.mp4 (640x480)
+let W, H, src, hsv, bp, hist, mask, lo, hi, trackWindow, crit, ctx;
+
+var Module = { onRuntimeInitialized: async () => {
+    await new Promise(r => VIDEO.readyState >= 2 ? r() : (VIDEO.onloadeddata = r));
+    W = VIDEO.videoWidth; H = VIDEO.videoHeight;
+    src = new cv.Mat(H, W, cv.CV_8UC4); hsv = new cv.Mat(); bp = new cv.Mat(); hist = new cv.Mat(); mask = new cv.Mat();
+    // pixels that are colourful and bright enough to have a reliable hue (HSV, hue 0-179)
+    lo = new cv.Mat(H, W, cv.CV_8UC3, [0, 60, 100, 0]); hi = new cv.Mat(H, W, cv.CV_8UC3, [180, 255, 255, 0]);
+    crit = new cv.TermCriteria(cv.TermCriteria_EPS | cv.TermCriteria_COUNT, 10, 1);   // stop after 10 steps or < 1 px move
+    const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    // learn the colour model on the first frame
+    await new Promise(r => { VIDEO.onseeked = r; VIDEO.currentTime = 0.01; });
+    grabHsv();
+    // 1. hue histogram of the object: 30 bins over the pixels inside BOX (dark / grey pixels masked out)
+    trackWindow = new cv.Rect(BOX.x, BOX.y, BOX.width, BOX.height);
+    const roi = hsv.roi(trackWindow), roiMask = new cv.Mat();
+    const loR = lo.roi(trackWindow), hiR = hi.roi(trackWindow);   // roi() makes views that must be deleted too
+    cv.inRange(roi, loR, hiR, roiMask);
+    const vec = new cv.MatVector(); vec.push_back(roi);
+    cv.calcHist(vec, [0], roiMask, hist, [30], [0, 180]);
+    cv.normalize(hist, hist, 0, 255, cv.NORM_MINMAX);
+    [roi, roiMask, loR, hiR, vec].forEach(m => m.delete());
+    document.getElementById('play').disabled = false;
+} };
+
+function grabHsv() {
+    ctx.drawImage(VIDEO, 0, 0, W, H);
+    src.data.set(ctx.getImageData(0, 0, W, H).data);
+    cv.cvtColor(src, hsv, cv.COLOR_RGBA2RGB);
+    cv.cvtColor(hsv, hsv, cv.COLOR_RGB2HSV);
+}
+
+function processFrame() {
+    grabHsv();
+    // 2. back-projection: every pixel gets the histogram value of its hue = "how object-like is this colour"
+    const vec = new cv.MatVector(); vec.push_back(hsv);
+    cv.calcBackProject(vec, [0], hist, bp, [0, 180], 1);
+    vec.delete();
+    cv.inRange(hsv, lo, hi, mask);          // ignore dark / grey pixels here too
+    cv.bitwise_and(bp, mask, bp);
+    // 3. CamShift: mean-shift the window to the densest part of the back-projection, then fit a rotated box
+    const [box, win] = cv.CamShift(bp, trackWindow, crit);
+    if (win.width > 4 && win.height > 4) trackWindow = win;   // this window is where the next search starts
+    // 4. draw the rotated box
+    const pts = cv.RotatedRect.points(box);
+    for (let i = 0; i < 4; i++) cv.line(src, pts[i], pts[(i + 1) % 4], [26, 115, 232, 255], 3);
+    cv.imshow('out', src);
+    if (!VIDEO.paused) requestAnimationFrame(processFrame);
+}
+
+document.getElementById('play').onclick = () => {
+    if (VIDEO.paused) { VIDEO.play(); requestAnimationFrame(processFrame); document.getElementById('play').textContent = 'Stop'; }
+    else { VIDEO.pause(); document.getElementById('play').textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

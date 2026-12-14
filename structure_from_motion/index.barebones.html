@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html>
+<!-- Two-view structure from motion, minimal version. Needs images/church/DJI_0352.jpg + DJI_0354.jpg and
+     ../rapid_3d_tracking/opencv_rapid.js (custom OpenCV.js build that has AKAZE, recoverPose and triangulatePoints).
+     The full page (index.html) adds more views (solvePnPRansac), refinement and a three.js viewer. -->
+<head>
+<meta charset="utf-8">
+<title>Structure from motion, two views (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 24px; color: #202124; }
+    .row { display: flex; gap: 8px; margin-bottom: 12px; }
+    .row img { width: 320px; border-radius: 8px; }
+    canvas { background: #111; border-radius: 8px; cursor: grab; max-width: 100%; }
+    pre { background: #f1f3f4; padding: 8px 12px; border-radius: 8px; }
+</style>
+</head>
+<body>
+<div class="row">
+    <img id="imgA" src="images/church/DJI_0352.jpg">
+    <img id="imgB" src="images/church/DJI_0354.jpg">
+</div>
+<canvas id="view" width="800" height="500"></canvas>
+<pre id="info">Loading OpenCV…</pre>
+
+<script src="../rapid_3d_tracking/opencv_rapid.js"></script>
+<script>
+const FOCAL = 0.78;   // focal length / image width: 28 mm-equivalent lens (from EXIF) -> 28 / 36 = 0.78
+const info = document.getElementById('info');
+
+// Natural-size RGBA Mat of an <img> (cv.imread(img) would use the displayed 320 px size).
+function readImage(img) {
+    const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+    c.getContext('2d').drawImage(img, 0, 0);
+    return cv.imread(c);
+}
+
+async function run() {
+    cv = await cv;   // this custom build hands out `cv` as a Promise
+    await Promise.all([...document.images].map(im => im.decode()));
+    const rgbaA = readImage(imgA), rgbaB = readImage(imgB), grayA = new cv.Mat(), grayB = new cv.Mat();
+    cv.cvtColor(rgbaA, grayA, cv.COLOR_RGBA2GRAY); cv.cvtColor(rgbaB, grayB, cv.COLOR_RGBA2GRAY);
+
+    // 1. Features: AKAZE finds corners/blobs and describes each with a binary descriptor.
+    const akaze = new cv.AKAZE(); akaze.setThreshold(0.0002);
+    const kpA = new cv.KeyPointVector(), kpB = new cv.KeyPointVector(), dA = new cv.Mat(), dB = new cv.Mat(), none = new cv.Mat();
+    akaze.detectAndCompute(grayA, none, kpA, dA); akaze.detectAndCompute(grayB, none, kpB, dB);
+
+    // 2. Matching: 2 nearest neighbours per descriptor, keep a match only if clearly better than the 2nd (ratio test).
+    const bf = new cv.BFMatcher(cv.NORM_HAMMING, false), knn = new cv.DMatchVectorVector();
+    bf.knnMatch(dA, dB, knn, 2);
+    const pA = [], pB = [];
+    for (let i = 0; i < knn.size(); i++) {
+        const m = knn.get(i);
+        if (m.size() === 2 && m.get(0).distance < 0.8 * m.get(1).distance) {
+            const a = kpA.get(m.get(0).queryIdx).pt, b = kpB.get(m.get(0).trainIdx).pt;
+            pA.push(a.x, a.y); pB.push(b.x, b.y);
+        }
+        m.delete();
+    }
+    const n = pA.length / 2;
+    const ptsA = cv.matFromArray(n, 1, cv.CV_64FC2, pA), ptsB = cv.matFromArray(n, 1, cv.CV_64FC2, pB);
+
+    // 3. Camera matrix K (pixels): focal length and principal point at the image centre.
+    const w = grayA.cols, h = grayA.rows, f = FOCAL * Math.max(w, h);
+    const K = cv.matFromArray(3, 3, cv.CV_64F, [f, 0, w / 2, 0, f, h / 2, 0, 0, 1]), dist = cv.Mat.zeros(1, 5, cv.CV_64F);
+
+    // 4. Essential matrix with RANSAC: the relative motion that explains most matches (mask = inliers).
+    const mask = new cv.Mat();
+    const E = cv.findEssentialMat(ptsA, ptsB, K, cv.RANSAC, 0.999, 1.0, 1000, mask);
+
+    // 5. recoverPose splits E into rotation R and translation direction t (|t| = 1: the scale is unknown).
+    const R = new cv.Mat(), t = new cv.Mat(), poseMask = new cv.Mat();
+    cv.recoverPose(ptsA, ptsB, K, dist, K, dist, E, R, t, cv.RANSAC, 0.999, 1.0, poseMask);
+
+    // 6. Triangulate the inliers: P1 = K[I|0] (camera A at the origin), P2 = K[R|t].
+    const r = R.data64F, tv = t.data64F, k = K.data64F;
+    const Rt = [r[0], r[1], r[2], tv[0], r[3], r[4], r[5], tv[1], r[6], r[7], r[8], tv[2]];
+    const P2v = []; for (let i = 0; i < 3; i++) for (let j = 0; j < 4; j++) P2v.push(k[3 * i] * Rt[j] + k[3 * i + 1] * Rt[4 + j] + k[3 * i + 2] * Rt[8 + j]);
+    const P1 = cv.matFromArray(3, 4, cv.CV_64F, [f, 0, w / 2, 0, 0, f, h / 2, 0, 0, 0, 1, 0]), P2 = cv.matFromArray(3, 4, cv.CV_64F, P2v);
+    const inl = []; for (let i = 0; i < n; i++) if (poseMask.data[i]) inl.push(i);
+    const ax = inl.map(i => pA[2 * i]), ay = inl.map(i => pA[2 * i + 1]), bx = inl.map(i => pB[2 * i]), by = inl.map(i => pB[2 * i + 1]);
+    const m1 = cv.matFromArray(2, inl.length, cv.CV_64F, [...ax, ...ay]), m2 = cv.matFromArray(2, inl.length, cv.CV_64F, [...bx, ...by]);   // 2 x N
+    const X4 = new cv.Mat();
+    cv.triangulatePoints(P1, P2, m1, m2, X4);   // 4 x N homogeneous points
+
+    // 7. Back to 3D (divide by w), keep points in front of camera A, colour them from image A.
+    const N = inl.length, d = X4.data64F, pix = rgbaA.data, points = [];
+    for (let j = 0; j < N; j++) {
+        const W = d[3 * N + j], X = [d[j] / W, d[N + j] / W, d[2 * N + j] / W];
+        if (X[2] <= 0 || X[2] > 50) continue;
+        const o = 4 * (Math.round(ay[j]) * w + Math.round(ax[j]));
+        points.push({ X, color: `rgb(${pix[o]},${pix[o + 1]},${pix[o + 2]})` });
+    }
+    const C2 = [0, 1, 2].map(i => -(r[i] * tv[0] + r[3 + i] * tv[1] + r[6 + i] * tv[2]));   // camera B centre = -R^T t
+    info.textContent = `${kpA.size()} + ${kpB.size()} keypoints, ${n} ratio-test matches, ${N} pose inliers, ${points.length} 3D points\n` +
+        `camera B centre (camera A = origin, baseline = 1): ${C2.map(v => v.toFixed(2)).join(', ')}`;
+
+    // 8. Free everything OpenCV allocated (opencv.js has no garbage collector for Mats).
+    [rgbaA, rgbaB, grayA, grayB, akaze, kpA, kpB, dA, dB, none, bf, knn, ptsA, ptsB, K, dist, mask, E, R, t, poseMask, P1, P2, m1, m2, X4]
+        .forEach(o => o.delete());
+
+    draw3D(points, [[0, 0, 0], C2]);
+}
+
+// Tiny 2D-canvas point-cloud viewer: rotate around the cloud centre, perspective-project, drag to orbit.
+function draw3D(points, cams) {
+    const cvs = document.getElementById('view'), g = cvs.getContext('2d');
+    const zs = points.map(p => p.X[2]).sort((a, b) => a - b), mid = [0, 0, zs[zs.length >> 1]];
+    let yaw = 0.6, pitch = -0.3;
+    function project(X) {   // OpenCV axes: x right, y down, z forward
+        let x = X[0] - mid[0], y = X[1] - mid[1], z = X[2] - mid[2];
+        [x, z] = [x * Math.cos(yaw) + z * Math.sin(yaw), -x * Math.sin(yaw) + z * Math.cos(yaw)];
+        [y, z] = [y * Math.cos(pitch) - z * Math.sin(pitch), y * Math.sin(pitch) + z * Math.cos(pitch)];
+        const s = 700 / (z + 2.5 * mid[2]);
+        return [cvs.width / 2 + x * s, cvs.height / 2 + y * s];
+    }
+    function render() {
+        g.clearRect(0, 0, cvs.width, cvs.height);
+        for (const p of points) { const [u, v] = project(p.X); g.fillStyle = p.color; g.fillRect(u - 1, v - 1, 3, 3); }
+        cams.forEach((C, i) => { const [u, v] = project(C); g.fillStyle = i ? '#fbbc04' : '#4285f4'; g.fillRect(u - 5, v - 5, 10, 10); });
+    }
+    let drag = null;
+    cvs.onpointerdown = e => drag = [e.clientX, e.clientY];
+    onpointerup = () => drag = null;
+    cvs.onpointermove = e => { if (!drag) return; yaw += (e.clientX - drag[0]) / 200; pitch -= (e.clientY - drag[1]) / 200; drag = [e.clientX, e.clientY]; render(); };
+    render();
+}
+
+run().catch(e => info.textContent = 'Error: ' + (e.message || e));
+</script>
+</body>
+</html>

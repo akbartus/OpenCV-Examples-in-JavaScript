@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html>
+<!-- Matching a template several times, minimal version. Needs multi_stamps.jpg (image) and multi_stamps_face.jpg (template). -->
+<head><meta charset="utf-8"><title>Multiple template matching (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="image" src="multi_stamps.jpg" hidden> <img id="templ" src="multi_stamps_face.jpg">
+<p id="info"></p>
+<canvas id="out"></canvas>
+
+<script>
+const THRESHOLD = 0.985;    // normalised score a position must exceed to count as a match
+
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));
+    const src = cv.imread('image'), templ = cv.imread('templ');      // 1. RGBA Mats
+
+    // 2. score every position (one float per position, 1.0 = perfect match)
+    const scores = new cv.Mat();
+    cv.matchTemplate(src, templ, scores, cv.TM_CCORR_NORMED);
+
+    // 3. instead of only the maximum, keep EVERY position above the threshold, best first
+    const hits = [], s = scores.data32F;
+    for (let y = 0; y < scores.rows; y++)
+        for (let x = 0; x < scores.cols; x++)
+            if (s[y * scores.cols + x] > THRESHOLD) hits.push({ x, y, score: s[y * scores.cols + x] });
+    hits.sort((a, b) => b.score - a.score);
+
+    // 4. neighbouring positions of the same object also pass: non-maximum suppression drops any hit
+    //    closer than half a template to a hit we already kept
+    const kept = [];
+    for (const h of hits)
+        if (!kept.some(k => Math.abs(k.x - h.x) < templ.cols / 2 && Math.abs(k.y - h.y) < templ.rows / 2)) kept.push(h);
+
+    // 5. draw one box per match
+    for (const k of kept)
+        cv.rectangle(src, new cv.Point(k.x, k.y), new cv.Point(k.x + templ.cols, k.y + templ.rows), [52, 168, 83, 255], 2);
+    cv.imshow('out', src);
+    document.getElementById('info').textContent = `${kept.length} matches (${hits.length} positions above ${THRESHOLD})`;
+
+    src.delete(); templ.delete(); scores.delete();                    // 6. free the Mats
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

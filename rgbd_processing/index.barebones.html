@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html>
+<!-- RGB-D processing, minimal version: two frames of the TUM RGB-D subset in this folder -> 3D points, surface normals,
+     and the camera motion between them with dense photometric odometry (RgbdOdometry), compared with the ground truth.
+     Needs rgb/, depth/, frames.json and ../rapid_3d_tracking/opencv_rapid.js (custom OpenCV.js build with the rgbd module).
+     The full page (index.html) adds planes, a whole-sequence trajectory, a fused map and a three.js viewer.
+     Data: TUM RGB-D benchmark (Sturm et al., IROS 2012), CC BY 4.0. -->
+<head>
+<meta charset="utf-8">
+<title>RGB-D normals and odometry (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 24px; color: #202124; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .row img, .row canvas { width: 320px; border-radius: 8px; }
+    pre { background: #f1f3f4; padding: 8px 12px; border-radius: 8px; }
+</style>
+</head>
+<body>
+<div class="row">
+    <img id="rgbA" alt="frame A">
+    <img id="rgbB" alt="frame B">
+    <canvas id="normals" width="320" height="240"></canvas>
+</div>
+<pre id="info">Loading OpenCV…</pre>
+
+<script src="../rapid_3d_tracking/opencv_rapid.js"></script>
+<script>
+const A = 0, B = 2;   // frame indices (frames are about 1/15 s apart)
+const info = document.getElementById('info');
+
+// 16-bit greyscale PNG -> Uint16Array. A canvas would cut the depth to 8 bits, so decode the file:
+// collect the IDAT chunks, inflate them (zlib = 'deflate' format) and undo the per-row filters.
+async function decodePNG16(url) {
+    const b = new Uint8Array(await (await fetch(url)).arrayBuffer()), dv = new DataView(b.buffer);
+    let p = 8, w, h; const idat = [];
+    while (p < b.length) {
+        const len = dv.getUint32(p), type = String.fromCharCode(...b.subarray(p + 4, p + 8));
+        if (type === 'IHDR') { w = dv.getUint32(p + 8); h = dv.getUint32(p + 12); }
+        if (type === 'IDAT') idat.push(b.subarray(p + 8, p + 8 + len));
+        p += 12 + len;
+    }
+    const raw = new Uint8Array(await new Response(new Blob(idat).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
+    const stride = 2 * w, out = new Uint16Array(w * h);
+    let prev = new Uint8Array(stride), cur = new Uint8Array(stride);
+    for (let y = 0; y < h; y++) {
+        const o = y * (stride + 1), f = raw[o];   // filter type of this row: 0 none, 1 sub, 2 up, 3 average, 4 Paeth
+        for (let x = 0; x < stride; x++) {
+            const a = x >= 2 ? cur[x - 2] : 0, up = prev[x], c = x >= 2 ? prev[x - 2] : 0;
+            let pr = 0;
+            if (f === 1) pr = a; else if (f === 2) pr = up; else if (f === 3) pr = (a + up) >> 1;
+            else if (f === 4) { const q = a + up - c, pa = Math.abs(q - a), pb = Math.abs(q - up), pc = Math.abs(q - c); pr = pa <= pb && pa <= pc ? a : pb <= pc ? up : c; }
+            cur[x] = (raw[o + 1 + x] + pr) & 255;
+        }
+        for (let x = 0; x < w; x++) out[y * w + x] = (cur[2 * x] << 8) | cur[2 * x + 1];   // big-endian samples
+        [prev, cur] = [cur, prev];
+    }
+    return out;
+}
+
+function loadImage(img, src) {
+    return new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = src; });
+}
+
+// One frame -> gray image (8UC1) and depth in metres (32FC1, NaN = no measurement)
+async function loadFrame(meta, img, scale) {
+    const [, depth] = await Promise.all([loadImage(img, meta.rgb), decodePNG16(meta.depth)]);
+    const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+    c.getContext('2d').drawImage(img, 0, 0);
+    const rgba = cv.imread(c), gray = new cv.Mat();
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY); rgba.delete();
+    const d16 = new cv.Mat(c.height, c.width, cv.CV_16UC1); d16.data16U.set(depth);
+    const dm = new cv.Mat();
+    cv.rgbd_rescaleDepth(d16, cv.CV_32F, dm, scale); d16.delete();   // TUM: value / 5000 = metres
+    return { gray, dm, raw: depth };
+}
+
+// Ground-truth pose (camera-to-world, TUM: t + quaternion x y z w) as a row-major 4x4
+function pose({ t, q_xyzw: [x, y, z, w] }) {
+    return [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), t[0],
+            2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w), t[1],
+            2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y), t[2], 0, 0, 0, 1];
+}
+function inv(T) {   // inverse of a rigid motion [R t]: [R^T  -R^T t]
+    const r = i => [T[i], T[4 + i], T[8 + i]], t = [T[3], T[7], T[11]];
+    const rows = [0, 1, 2].map(r), dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    return [...rows[0], -dot(rows[0], t), ...rows[1], -dot(rows[1], t), ...rows[2], -dot(rows[2], t), 0, 0, 0, 1];
+}
+function mul(P, Q) {
+    const C = new Array(16).fill(0);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) for (let k = 0; k < 4; k++) C[4 * i + j] += P[4 * i + k] * Q[4 * k + j];
+    return C;
+}
+const mm = T => (1000 * Math.hypot(T[3], T[7], T[11])).toFixed(1) + ' mm';
+const deg = T => (Math.acos(Math.min(1, (T[0] + T[5] + T[10] - 1) / 2)) * 180 / Math.PI).toFixed(2) + '°';
+
+async function run() {
+    cv = await cv;   // this custom build hands out `cv` as a Promise
+    const meta = await (await fetch('frames.json')).json(), k = meta.intrinsics;
+    const K = cv.matFromArray(3, 3, cv.CV_64F, [k.fx, 0, k.cx, 0, k.fy, k.cy, 0, 0, 1]);
+    const a = await loadFrame(meta.frames[A], rgbA, meta.depth_scale), b = await loadFrame(meta.frames[B], rgbB, meta.depth_scale);
+    const W = a.dm.cols, H = a.dm.rows, centre = (H / 2) * W + W / 2;
+
+    // 1. Depth -> organised point cloud: X = (u - cx) z / fx, Y = (v - cy) z / fy, Z = z, one point per pixel
+    const pts = new cv.Mat();
+    cv.rgbd_depthTo3d(a.dm, K, pts);
+
+    // 2. Surface normals (FALS: local least-squares plane fit in a 5x5 window)
+    const rn = new cv.rgbd_RgbdNormals(H, W, cv.CV_32F, K, 5, cv.RgbdNormals_RGBD_NORMALS_METHOD_FALS);
+    const normals = new cv.Mat();
+    let t0 = performance.now();
+    rn.apply(pts, normals);
+    const msNormals = performance.now() - t0;
+
+    // show them: red = right, green = up, blue = towards the camera (normals point to the camera); no data = black
+    const ctx = document.getElementById('normals').getContext('2d'), im = ctx.createImageData(W, H), n = normals.data32F;
+    for (let p = 0; p < W * H; p++) {
+        const ok = n[3 * p] === n[3 * p];   // NaN check
+        im.data[4 * p] = ok ? (n[3 * p] + 1) * 127.5 : 0;
+        im.data[4 * p + 1] = ok ? (1 - n[3 * p + 1]) * 127.5 : 0;
+        im.data[4 * p + 2] = ok ? (1 - n[3 * p + 2]) * 127.5 : 0;
+        im.data[4 * p + 3] = 255;
+    }
+    ctx.putImageData(im, 0, 0);
+
+    // 3. Dense photometric odometry A -> B. maxDepth 8 m: the 4 m default ignores too much of this room.
+    const odom = new cv.rgbd_RgbdOdometry(K, 0, 8), Rt = new cv.Mat(), none = new cv.Mat();
+    t0 = performance.now();
+    const ok = odom.compute(a.gray, a.dm, none, b.gray, b.dm, none, Rt);   // X_B = Rt * X_A
+    const msOdom = performance.now() - t0;
+    const est = Array.from(Rt.data64F);
+
+    // 4. Ground truth of the same motion: X_B = inv(T_world<-B) * T_world<-A * X_A
+    const gt = mul(inv(pose(meta.frames[B].pose)), pose(meta.frames[A].pose));
+    const err = mul(inv(gt), est);
+    const row = T => [0, 1, 2].map(i => [T[4 * i], T[4 * i + 1], T[4 * i + 2], T[4 * i + 3]].map(v => v.toFixed(4).padStart(8)).join(' ')).join('\n');
+
+    info.textContent =
+        `depth at the centre pixel: raw ${a.raw[centre]} -> ${a.dm.data32F[centre].toFixed(4)} m, point ` +
+        `(${[0, 1, 2].map(i => pts.data32F[3 * centre + i].toFixed(3)).join(', ')})\n` +
+        `normals (FALS): ${msNormals.toFixed(1)} ms (first call includes setting up tables), centre normal ` +
+        `(${[0, 1, 2].map(i => n[3 * centre + i].toFixed(3)).join(', ')})\n\n` +
+        `odometry frame ${A} -> ${B}: ${ok ? 'success' : 'FAILED'} in ${msOdom.toFixed(1)} ms\n` +
+        `estimated Rt:\n${row(est)}\nground truth:\n${row(gt)}\n` +
+        `motion: estimated ${mm(est)} / ${deg(est)}, ground truth ${mm(gt)} / ${deg(gt)}\n` +
+        `error: ${mm(err)} / ${deg(err)}`;
+
+    // 5. Free what OpenCV allocated (opencv.js has no garbage collector for Mats)
+    [K, a.gray, a.dm, b.gray, b.dm, pts, rn, normals, odom, Rt, none].forEach(o => o.delete());
+}
+
+run().catch(e => info.textContent = 'Error: ' + (e.message || e));
+</script>
+</body>
+</html>

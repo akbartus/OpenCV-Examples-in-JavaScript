@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html>
+<!-- Document (rectangle) detection in video, minimal version. Needs document_video.mp4 next to this file. -->
+<head>
+<meta charset="utf-8">
+<title>Document scanner in video (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    button { padding: 6px 18px; font-size: 15px; cursor: pointer; }
+    canvas { display: block; max-width: 100%; margin-top: 8px; }
+    pre { font-size: 14px; }
+    .row { display: flex; gap: 12px; align-items: flex-start; }
+    #page { max-width: 30%; }
+</style>
+</head>
+<body>
+<button id="play" disabled>Play</button>
+<div class="row"><canvas id="out"></canvas> <canvas id="page"></canvas></div>
+<video id="video" src="document_video.mp4" muted playsinline loop style="display:none"></video>
+<!-- Webcam instead: VIDEO.srcObject = await navigator.mediaDevices.getUserMedia({ video: true }); VIDEO.play(); -->
+
+<script>
+const VIDEO = document.getElementById('video');
+let W, H, src, gray, edges, hierarchy, warped, ctx;
+
+var Module = { onRuntimeInitialized: async () => {
+    await new Promise(r => VIDEO.readyState >= 2 ? r() : (VIDEO.onloadeddata = r));
+    W = VIDEO.videoWidth; H = VIDEO.videoHeight;
+    src = new cv.Mat(H, W, cv.CV_8UC4);   // work Mats: created once, reused every frame
+    gray = new cv.Mat(); edges = new cv.Mat(); hierarchy = new cv.Mat(); warped = new cv.Mat();
+    const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    document.getElementById('play').disabled = false;
+} };
+
+// Returns the page as 4 [x, y] corners, or null.
+function findPage() {
+    // 1. edges: gray -> blur (hides paper texture) -> Canny with low thresholds (white page on a light desk)
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
+    cv.Canny(gray, edges, 30, 90);
+    // 2. contours of the edge picture
+    const contours = new cv.MatVector();
+    cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+    let best = null, bestArea = 0.05 * W * H;            // the page must cover at least 5 % of the frame
+    for (let i = 0; i < contours.size(); i++) {
+        const c = contours.get(i), hull = new cv.Mat(), approx = new cv.Mat();   // get() returns a new Mat: delete it
+        // 3. convex hull closes gaps in the outline; approxPolyDP simplifies it to a polygon
+        cv.convexHull(c, hull, false, true);
+        cv.approxPolyDP(hull, approx, 0.02 * cv.arcLength(hull, true), true);
+        const area = cv.contourArea(approx);
+        // 4. the biggest 4-cornered polygon is the page
+        if (approx.rows === 4 && area > bestArea) { bestArea = area; best = Array.from(approx.data32S); }
+        [c, hull, approx].forEach(m => m.delete());
+    }
+    contours.delete();
+    if (!best) return null;
+    // 5. order corners top-left, top-right, bottom-right, bottom-left (smallest/largest x+y and y-x)
+    const p = [0, 1, 2, 3].map(i => [best[2 * i], best[2 * i + 1]]);
+    const by = f => p.slice().sort((a, b) => f(a) - f(b));
+    return [by(q => q[0] + q[1])[0], by(q => q[1] - q[0])[0], by(q => q[0] + q[1])[3], by(q => q[1] - q[0])[3]];
+}
+
+function processFrame() {
+    ctx.drawImage(VIDEO, 0, 0, W, H);
+    src.data.set(ctx.getImageData(0, 0, W, H).data);
+    const q = findPage();
+    if (q) {
+        // 6. perspective transform: map the 4 corners onto an upright rectangle and warp
+        const w = Math.round(Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]));
+        const h = Math.round(Math.hypot(q[3][0] - q[0][0], q[3][1] - q[0][1]));
+        const from = cv.matFromArray(4, 1, cv.CV_32FC2, q.flat());
+        const to = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, h, 0, h]);
+        const M = cv.getPerspectiveTransform(from, to);
+        cv.warpPerspective(src, warped, M, new cv.Size(w, h));
+        cv.imshow('page', warped);
+        [from, to, M].forEach(m => m.delete());
+        for (let i = 0; i < 4; i++) cv.line(src, new cv.Point(...q[i]), new cv.Point(...q[(i + 1) % 4]), [0, 120, 255, 255], 3);
+    }
+    cv.imshow('out', src);
+    if (!VIDEO.paused) requestAnimationFrame(processFrame);
+}
+
+document.getElementById('play').onclick = () => {
+    if (VIDEO.paused) { VIDEO.play(); requestAnimationFrame(processFrame); document.getElementById('play').textContent = 'Stop'; }
+    else { VIDEO.pause(); document.getElementById('play').textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

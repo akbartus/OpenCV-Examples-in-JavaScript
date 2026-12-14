@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<!-- Read and display an image, minimal version. Needs macaw.jpg next to this file. -->
+<head><meta charset="utf-8"><title>Read and display an image (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="img" src="macaw.jpg"> <canvas id="out"></canvas>
+
+<script>
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));   // wait for the image
+
+    // 1. read: <img> (or a <canvas>, or its id) -> cv.Mat with RGBA pixels (CV_8UC4).
+    //    cv.imread uses the displayed size of the <img>, so don't scale it with CSS.
+    const src = cv.imread('img');
+
+    // 2. process: any OpenCV function in between, here a colour conversion to one-channel grayscale.
+    //    (For HSV or Lab, first convert RGBA -> RGB: those conversions expect 3 channels.)
+    const dst = new cv.Mat();
+    cv.cvtColor(src, dst, cv.COLOR_RGBA2GRAY);
+
+    // 3. display: cv.Mat -> <canvas> (the canvas is resized to the Mat)
+    cv.imshow('out', dst);
+
+    // 4. free the WebAssembly memory
+    src.delete(); dst.delete();
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

@@ -1,51 +1,87 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
-    <meta charset="utf-8">
-    <title>Read and Write an Image in OpenCV.js</title>
-    <script async src="https://docs.opencv.org/4.8.0/opencv.js" type="text/javascript"></script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Read and display an image · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 360px; }
+        .row figure img, .row figure canvas { width: 100%; }
+    </style>
 </head>
 
 <body>
-    <p id="status">OpenCV.js is loading...</p>
-    <div>
-        <img id="imageSrc" src="sampleImgTwo.jpg" />
-            <canvas id="canvasOutput"></canvas>
-            <div class="caption">canvasOutput</div>
-  
+    <h1>Read and display an image</h1>
+    <p class="lead"><code>cv.imread</code> turns an image or canvas into a <code>cv.Mat</code> (RGBA pixels),
+        <code>cv.imshow</code> draws a Mat on a canvas. In between you can run any OpenCV function — here a
+        colour conversion to grayscale.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <label>Conversion
+            <select id="conv">
+                <option value="COLOR_RGBA2GRAY">Grayscale</option>
+                <option value="COLOR_RGB2HSV">HSV (shown as RGB)</option>
+                <option value="COLOR_RGB2Lab">Lab (shown as RGB)</option>
+                <option value="COLOR_RGBA2BGRA">Swap red and blue</option>
+            </select>
+        </label>
+        <label>Your image <input type="file" id="file" accept="image/*"></label>
     </div>
-    <script type="text/javascript">
-        /* Call Emscripten to get even onRunTimeInitialized. 
-        Otherwise it will throw an error if we want to smth that uses opencv */
-        let Module = {
-            onRuntimeInitialized() {
-                document.getElementById('status').innerHTML = 'OpenCV.js is ready.';
-                onOpenCvReady()
+    <div class="row">
+        <figure><img id="imageSrc" src="macaw.jpg" alt="Sample photo"><figcaption>Input &lt;img&gt;</figcaption></figure>
+        <figure><canvas id="canvasOutput"></canvas><figcaption>Output canvas</figcaption></figure>
+    </div>
+
+    <p class="lead" style="font-size: 0.85em">Sample photo: <a href="https://commons.wikimedia.org/wiki/File:Scarlet_macaw_(Ara_macao_cyanopterus)_Copan.jpg">"Scarlet macaw (Ara macao cyanopterus) Copan"</a> by Charles J. Sharp, <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>, via Wikimedia Commons; resized.</p>
+    <script>
+        const $ = id => document.getElementById(id);
+        // cv.imread(<img>) uses the *displayed* size of the image (CSS may shrink it), so read the
+        // image at its natural size through an off-screen canvas instead.
+        function imreadNatural(im) {
+            const c = document.createElement('canvas');
+            c.width = im.naturalWidth; c.height = im.naturalHeight;
+            c.getContext('2d').drawImage(im, 0, 0);
+            return cv.imread(c);
+        }
+        // resolves when every <img> on the page has finished loading
+        const imagesLoaded = () => Promise.all([...document.images].map(im => im.complete ? 0 : new Promise(r => im.onload = im.onerror = r)));
+
+        function render() {
+            const src = imreadNatural($('imageSrc'));    // RGBA, CV_8UC4
+            const dst = new cv.Mat();
+            const code = $('conv').value;
+            if (code === 'COLOR_RGBA2GRAY' || code === 'COLOR_RGBA2BGRA') {
+                cv.cvtColor(src, dst, cv[code]);
+            } else {
+                const rgb = new cv.Mat();
+                cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB);   // HSV / Lab conversions expect 3 channels
+                cv.cvtColor(rgb, dst, cv[code]);
+                rgb.delete();
+            }
+            cv.imshow('canvasOutput', dst);
+            window.__debug = { channels: dst.channels(), cols: dst.cols, rows: dst.rows };
+            src.delete(); dst.delete();
+        }
+
+        window.Module = {
+            async onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                await imagesLoaded();
+                render();
             }
         };
-        function onOpenCvReady() {
-            /* 
-            cv.imread("canvasID/canvas or imageID or image")
-            is used to read image in OpenCV.js
-            new cv.Mat() - we are saving image in OpenCV in this way
-            cv.imshow("canvas to display result", src) is used to display image in OpenCV
-            */
-            let src = cv.imread('imageSrc');
-            let dst = new cv.Mat();
-            // To distinguish the input and output, we graying the image.
-            // You can try different conversions.
-            // Here we convert RGBA image to Gray
-            cv.cvtColor(src, dst, cv.COLOR_RGBA2GRAY);
-            cv.imshow('canvasOutput', dst);
-            src.delete();
-            dst.delete();
-
-
-
-
-        }
+        $('conv').onchange = () => window.cv && cv.Mat && render();
+        $('file').onchange = e => {
+            const f = e.target.files[0]; if (!f) return;
+            $('imageSrc').onload = () => window.cv && cv.Mat && render();
+            $('imageSrc').src = URL.createObjectURL(f);
+        };
     </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

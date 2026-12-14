@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<!-- Loading OpenCV.js dynamically (on demand), minimal version. Needs lighthouse.jpg next to this file. -->
+<head><meta charset="utf-8"><title>Loading OpenCV.js dynamically (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<button id="load">Load OpenCV.js</button> <span id="status">Not loaded</span><br>
+<img id="img" src="lighthouse.jpg"> <canvas id="out"></canvas>
+
+<script>
+// 1. add the <script> element from JavaScript and resolve when the runtime is ready
+function loadOpenCv(url) {
+    return new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = url;
+        s.onerror = () => reject(new Error('Could not download ' + url));
+        s.onload = () => {
+            // 2. newer Emscripten builds make the global `cv` a Promise of the module...
+            if (cv instanceof Promise) cv.then(m => { window.cv = m; resolve(); });
+            // ...older ones (like the 4.10 build on docs.opencv.org) give the module, maybe not initialised yet
+            else if (cv.Mat) resolve();
+            else cv.onRuntimeInitialized = resolve;
+        };
+        document.body.appendChild(s);
+    });
+}
+
+document.getElementById('load').onclick = async () => {
+    document.getElementById('load').disabled = true;
+    document.getElementById('status').textContent = 'Loading...';
+    await loadOpenCv('https://docs.opencv.org/4.10.0/opencv.js');
+
+    // 3. now cv.* is safe: <img> -> Mat -> <canvas> (don't CSS-scale the <img>, imread uses the displayed size)
+    const mat = cv.imread('img');
+    cv.imshow('out', mat);
+    document.getElementById('status').textContent = `Ready. Mat ${mat.cols} x ${mat.rows}, ${mat.channels()} channels`;
+    mat.delete();                       // 4. free the WebAssembly memory
+};
+</script>
+</body>
+</html>

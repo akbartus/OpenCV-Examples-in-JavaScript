@@ -1,45 +1,66 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
+
 <head>
-    <meta charset="utf-8">
-    <title>Adding Images (Matrixes) in OpenCV.js</title>
-    <script async src="https://docs.opencv.org/4.8.0/opencv.js" type="text/javascript"></script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Adding images · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 360px; }
+        .row figure img, .row figure canvas { width: 100%; }
+    </style>
 </head>
 
 <body>
-    <p id="status">OpenCV.js is loading...</p>
-    <div>
-        <img src="img1.jpg" id="imgInput1" width="400" height="250">
-        <img src="img2.jpg" id="imgInput2" width="400" height="250">
-        <canvas id="canvasOutput"></canvas>
+    <h1>Adding images</h1>
+    <p class="lead">Images are matrices, so they can be added pixel by pixel with <code>cv.add</code>. OpenCV addition is <em>saturated</em>: 250 + 10 gives 255, not 4 (plain JavaScript typed-array maths would wrap around).</p>
+    <span id="status">Loading OpenCV.js…</span>
 
+    <div class="row">
+        <figure><img src="add_fireworks.jpg" id="imgInput1" alt="Image 1"><figcaption>src1</figcaption></figure>
+        <figure><img src="add_city.jpg" id="imgInput2" alt="Image 2"><figcaption>src2</figcaption></figure>
+        <figure><canvas id="canvasOutput"></canvas><figcaption>Result</figcaption></figure>
     </div>
-    <script type="text/javascript">
-        let Module = {
-            onRuntimeInitialized() {
-                document.getElementById('status').innerHTML = 'OpenCV.js is ready.';
-                onOpenCvReady()
+
+    <p class="lead" style="font-size: 0.85em">Sample photos: <a href="https://commons.wikimedia.org/wiki/File:Celebration_Fireworks_In_The_Black_Night_Sky.jpg">"Celebration Fireworks In The Black Night Sky"</a> by Uk2108, <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>, via Wikimedia Commons; cropped to 3:2 and resized<br>
+        <a href="https://commons.wikimedia.org/wiki/File:Minato_City,_Tokyo,_Japan_(Night).jpg">"Minato City, Tokyo, Japan (Night)"</a> by David Kernan, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>, via Wikimedia Commons; cropped to 3:2 and resized.</p>
+    <script>
+        const $ = id => document.getElementById(id);
+        // cv.imread(<img>) uses the *displayed* size of the image (CSS may shrink it), so read the
+        // image at its natural size through an off-screen canvas instead.
+        function imreadNatural(im) {
+            const c = document.createElement('canvas');
+            c.width = im.naturalWidth; c.height = im.naturalHeight;
+            c.getContext('2d').drawImage(im, 0, 0);
+            return cv.imread(c);
+        }
+        // resolves when every <img> on the page has finished loading
+        const imagesLoaded = () => Promise.all([...document.images].map(im => im.complete ? 0 : new Promise(r => im.onload = im.onerror = r)));
+        window.Module = {
+            async onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                await imagesLoaded();
+                const src1 = imreadNatural($('imgInput1'));
+                const src2 = imreadNatural($('imgInput2'));
+                // both inputs must have the same size and type
+                if (src2.cols !== src1.cols || src2.rows !== src1.rows) cv.resize(src2, src2, new cv.Size(src1.cols, src1.rows));
+                const dst = new cv.Mat();
+                const mask = new cv.Mat();   // empty mask = every pixel
+                /*
+                 cv.add(src1, src2, dst, mask, dtype)
+                   mask (optional): only pixels where mask != 0 are written
+                   dtype (optional): depth of dst; -1 = same as the inputs
+                */
+                cv.add(src1, src2, dst, mask, -1);
+                cv.imshow('canvasOutput', dst);
+                window.__debug = { cols: dst.cols, rows: dst.rows, pixel: Array.from(dst.ucharPtr(100, 100)) };
+                src1.delete(); src2.delete(); dst.delete(); mask.delete();
             }
         };
-        function onOpenCvReady() {
-            let src1 = cv.imread("imgInput1");
-            let src2 = cv.imread("imgInput2");
-            let dst = new cv.Mat();
-            let mask = new cv.Mat();
-            let dtype = -1;
-            /*
-            src1: The first source matrix.
-            src2: The second source matrix.
-            dst: The destination matrix where the result of the addition will be stored.
-            mask (optional): An optional mask specifying the operation's region of interest. Only the pixels specified by the mask will be modified.
-            dtype (optional): An optional data type parameter specifying the depth of the destination matrix. If not provided, the depth of dst will be inferred from src1 and src2.
-            */
-            cv.add(src1, src2, dst, mask, dtype);
-            cv.imshow('canvasOutput', dst);
-            src1.delete(); src2.delete(); dst.delete(); mask.delete();
-
-        }
     </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

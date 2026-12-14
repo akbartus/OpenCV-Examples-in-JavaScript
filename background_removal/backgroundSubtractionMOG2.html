@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Background Removal in Video (MOG2) · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+</head>
+
+<body>
+    <h1>Background removal in video</h1>
+    <p class="lead">For a static camera. MOG2 learns a per-pixel model of the background over time; whatever
+        does not fit the model is foreground. The mask is cleaned with morphology, feathered, and used to
+        composite the people onto a new background.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <button id="btnSample" disabled>Play sample video</button>
+        <button id="btnCam" disabled>Use camera</button>
+        <label>Video file <input type="file" id="file" accept="video/*"></label>
+        <button id="btnReset" class="outlined" disabled>Re-learn background</button>
+    </div>
+    <div class="toolbar">
+        <label>Background
+            <select id="replace">
+                <option value="blur">Blurred</option>
+                <option value="green">Green screen</option>
+                <option value="checker">Transparent</option>
+            </select>
+        </label>
+        <label>Learning rate <input type="range" id="lr" min="0" max="0.05" step="0.001" value="0.005"> <span id="lrVal">0.005</span></label>
+        <label><input type="checkbox" id="shadows" checked> Ignore shadows</label>
+    </div>
+
+    <div class="row">
+        <figure><canvas id="maskOut"></canvas><figcaption>Foreground mask</figcaption></figure>
+        <figure><canvas id="compOut"></canvas><figcaption>Composited result</figcaption></figure>
+    </div>
+    <pre id="info"></pre>
+
+    <script>
+        const $ = id => document.getElementById(id);
+        const W = 640, H = 480;
+        let mog, frame, rgb, fg, mask, soft, bgImg, kernel, checker, source = null, video = null;
+
+        function makeSubtractor() {
+            if (mog) mog.delete();
+            mog = new cv.BackgroundSubtractorMOG2(500, 16, true);   // history, varThreshold, detectShadows
+        }
+
+        window.Module = {
+            onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                frame = new cv.Mat(H, W, cv.CV_8UC4);
+                rgb = new cv.Mat(); fg = new cv.Mat(); mask = new cv.Mat(); soft = new cv.Mat(); bgImg = new cv.Mat();
+                kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(5, 5));
+                checker = new cv.Mat(H, W, cv.CV_8UC3);
+                for (let y = 0, d = checker.data; y < H; y++) for (let x = 0; x < W; x++) {
+                    const v = ((x >> 4) + (y >> 4)) & 1 ? 204 : 255, i = (y * W + x) * 3;
+                    d[i] = d[i + 1] = d[i + 2] = v;
+                }
+                makeSubtractor();
+                ['btnSample', 'btnCam', 'btnReset'].forEach(id => $(id).disabled = false);
+                requestAnimationFrame(loop);
+            }
+        };
+
+        // Each source button is a start / stop toggle; starting one source stops the other.
+        let kind = null;   // null | 'sample' | 'file' | 'camera'
+        function stopVideo() {
+            if (video) { video.pause(); if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop()); video.srcObject = null; video = null; }
+            source = null; kind = null;
+            $('btnSample').textContent = 'Play sample video'; $('btnCam').textContent = 'Use camera';
+        }
+        function useVideo(v, k) {
+            stopVideo();
+            video = v; kind = k;
+            if (k === 'sample') $('btnSample').textContent = 'Stop';
+            if (k === 'camera') $('btnCam').textContent = 'Stop camera';
+            const c = document.createElement('canvas'); c.width = W; c.height = H;
+            const ctx = c.getContext('2d', { willReadFrequently: true });
+            let lastTime = -1;
+            makeSubtractor(); frames = 0;
+            source = () => {
+                if (v.readyState < 2 || v.currentTime === lastTime) return false;   // only new frames
+                lastTime = v.currentTime;
+                // letterbox the video into W x H
+                const s = Math.min(W / v.videoWidth, H / v.videoHeight), dw = v.videoWidth * s, dh = v.videoHeight * s;
+                ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+                ctx.drawImage(v, (W - dw) / 2, (H - dh) / 2, dw, dh);
+                frame.data.set(ctx.getImageData(0, 0, W, H).data);
+                return true;
+            };
+        }
+        function videoFromUrl(url, k) {
+            const v = document.createElement('video');
+            v.muted = true; v.playsInline = true; v.loop = true; v.src = url;
+            useVideo(v, k); v.play().catch(() => {});   // ignore "interrupted by pause()" when stopped at once
+        }
+        $('btnSample').onclick = () => { if (kind === 'sample') { stopVideo(); return; } videoFromUrl('vtest.mp4', 'sample'); };
+        $('file').onchange = e => { const f = e.target.files[0]; if (f) videoFromUrl(URL.createObjectURL(f), 'file'); };
+        $('btnCam').onclick = async () => {
+            if (kind === 'camera') { stopVideo(); return; }
+            stopVideo();
+            try {
+                const v = document.createElement('video'); v.muted = true; v.playsInline = true;
+                v.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: W }, height: { ideal: H } }, audio: false });
+                await v.play(); useVideo(v, 'camera');
+            } catch (err) { $('info').textContent = 'Camera error: ' + err.message; }
+        };
+        $('btnReset').onclick = () => { if (source) makeSubtractor(); };
+        $('lr').oninput = () => $('lrVal').textContent = $('lr').value;
+
+        let frames = 0;
+        function loop() {
+            if (source && source()) {
+                const t0 = performance.now();
+                cv.cvtColor(frame, rgb, cv.COLOR_RGBA2RGB);
+                // the first frames have no background model yet, so learn fast at the start
+                const lr = frames < 30 ? -1 : +$('lr').value;
+                mog.apply(rgb, fg, lr);
+                // MOG2 output: 255 = foreground, 127 = shadow, 0 = background
+                cv.threshold(fg, mask, $('shadows').checked ? 200 : 100, 255, cv.THRESH_BINARY);
+                cv.morphologyEx(mask, mask, cv.MORPH_OPEN, kernel);                                  // remove speckles
+                cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, kernel, new cv.Point(-1, -1), 2);         // fill small holes
+                cv.GaussianBlur(mask, soft, new cv.Size(9, 9), 0);                                    // feathered edge
+                cv.imshow('maskOut', mask);
+                composite();
+                frames++;
+                $('info').textContent = `frame ${frames}   ${(performance.now() - t0).toFixed(1)} ms   foreground ${(100 * cv.countNonZero(mask) / (W * H)).toFixed(1)}%`;
+            }
+            requestAnimationFrame(loop);
+        }
+
+        function composite() {
+            const mode = $('replace').value;
+            if (mode === 'blur') cv.GaussianBlur(rgb, bgImg, new cv.Size(41, 41), 0);
+            else if (mode === 'green') { bgImg.create(H, W, cv.CV_8UC3); bgImg.setTo(new cv.Scalar(0, 177, 64)); }
+            else checker.copyTo(bgImg);
+            // out = frame * alpha + background * (1 - alpha), with alpha = feathered mask / 255
+            const out = new cv.Mat(H, W, cv.CV_8UC3);
+            const a = soft.data, f = rgb.data, b = bgImg.data, o = out.data;
+            for (let i = 0, j = 0; i < a.length; i++, j += 3) {
+                const al = a[i] / 255, bl = 1 - al;
+                o[j] = f[j] * al + b[j] * bl; o[j + 1] = f[j + 1] * al + b[j + 1] * bl; o[j + 2] = f[j + 2] * al + b[j + 2] * bl;
+            }
+            cv.imshow('compOut', out);
+            out.delete();
+        }
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+
+</html>

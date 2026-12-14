@@ -3,66 +3,186 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Aruco Marker Detection in Webcam using OpenCV.js</title>
+    <title>ArUco marker detection (camera) · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
 </head>
 
 <body>
-    <video id="input_video" width="320" height="240" autoplay></video>
-    <canvas id="output_canvas" width="320" height="240"></canvas>
-    <div id="threejs_canvas"></div>
-</body>
-<script async src="opencv.js" id="opencvjs" onload="main()"></script>
-<script>
-    async function main() {
-        console.log('main function');
+    <h1>ArUco marker detection in live video</h1>
+    <p class="lead">The ArUco detector runs on every frame (adaptive threshold, square contours, bit decoding,
+        dictionary lookup). A marker is only found with the dictionary it was printed from: the sample video shows
+        DICT_ARUCO_ORIGINAL markers, <a href="marker_for_video.pdf">marker_for_video.pdf</a> holds DICT_4X4_100 markers
+        you can print and show to your camera.</p>
+    <span id="status">Loading OpenCV.js…</span>
 
-        let canvas = document.getElementById("output_canvas");
-        let ctx = canvas.getContext("2d");
+    <div class="toolbar">
+        <button id="btnSample" disabled>Play sample</button>
+        <button id="btnCam" disabled>Start camera</button>
+        <label>Dictionary <select id="dictSel"></select></label>
+    </div>
+    <figure>
+        <canvas id="output_canvas" width="640" height="360"></canvas>
+        <figcaption>Camera / sample video with the detected markers.
+            Sample video: <code>test_data/test_video.mp4</code> from
+            <a href="https://github.com/fdcl-gwu/aruco-markers">fdcl-gwu/aruco-markers</a>, Copyright (c) 2021 Flight
+            Dynamics and Control Lab, <a href="https://github.com/fdcl-gwu/aruco-markers/blob/master/LICENSE">BSD 3-Clause License</a>;
+            cut to 10 s (from 4 s), scaled 1920×1080 → 640×360, re-encoded (H.264).</figcaption>
+    </figure>
+    <pre id="info"></pre>
 
-        let arucoDictionary = new cv.Dictionary(cv.DICT_4X4_100);
-        let parameters = new cv.DetectorParameters();
+    <script>
+        /* ---------------------------------------------------------------------------------
+         * Pipeline per frame:  video frame -> RGBA Mat -> ArucoDetector.detectMarkers -> draw.
+         *
+         * Frame sources (both fill the same RGBA Mat `frame`):
+         *   - the sample video: a real phone clip of a board of eight DICT_ARUCO_ORIGINAL markers (ids 0-7) on a monitor
+         *   - your camera (getUserMedia)
+         * Each source button is a toggle: click once to start, again to stop.
+         * --------------------------------------------------------------------------------- */
+        const $ = id => document.getElementById(id);
+        const SAMPLE_URL = 'aruco_card_fdcl.mp4', SAMPLE_FPS = 30, SAMPLE_DICT = 'DICT_ARUCO_ORIGINAL';
+        const DICTS = ['DICT_4X4_50', 'DICT_4X4_100', 'DICT_4X4_250', 'DICT_4X4_1000', 'DICT_5X5_50', 'DICT_5X5_100',
+            'DICT_5X5_250', 'DICT_5X5_1000', 'DICT_6X6_50', 'DICT_6X6_100', 'DICT_6X6_250', 'DICT_6X6_1000',
+            'DICT_7X7_50', 'DICT_7X7_100', 'DICT_7X7_250', 'DICT_7X7_1000', 'DICT_ARUCO_ORIGINAL',
+            'DICT_APRILTAG_16h5', 'DICT_APRILTAG_25h9', 'DICT_APRILTAG_36h10', 'DICT_APRILTAG_36h11'];
+        let W = 640, H = 360, frame = null;
 
-        const video = document.getElementById("input_video");
-        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-        video.srcObject = stream;
+        // ---------- frame sources ----------
+        const video = document.createElement('video');   // shared by the sample and the camera
+        video.muted = true; video.playsInline = true;
+        const grab = document.createElement('canvas');
+        const grabCtx = grab.getContext('2d', { willReadFrequently: true });
+        let kind = null, generation = 0, frameCount = 0, lastTime = -1;
 
-        const videoLoadedPromise = new Promise((resolve) => {
-            video.onloadedmetadata = () => {
-                video.play();
-                resolve();
-            };
-        });
-
-        await videoLoadedPromise;
-
-        const videoWidth = video.videoWidth;
-        const videoHeight = video.videoHeight;
-        canvas.width = videoWidth;
-        canvas.height = videoHeight;
-
-        let markerIds = new cv.Mat();
-        let markerCorners = new cv.MatVector();
-        let rgbImage = new cv.Mat(videoHeight, videoWidth, cv.CV_8UC3);
-
-        function processFrame() {
-            ctx.drawImage(video, 0, 0, videoWidth, videoHeight);
-            const imageData = ctx.getImageData(0, 0, videoWidth, videoHeight);
-            cv.cvtColor(cv.matFromImageData(imageData), rgbImage, cv.COLOR_RGBA2RGB, 0);
-            cv.detectMarkers(rgbImage, arucoDictionary, markerCorners, markerIds, parameters);
-            console.log(markerIds.data32S[0]); // to get the marker ID
-            if (markerIds.rows > 0) {
-                cv.drawDetectedMarkers(rgbImage, markerCorners, markerIds);
-                cv.imshow(canvas, rgbImage);
-            } else {
-                cv.imshow(canvas, cv.matFromImageData(imageData));
+        function setSize(w, h) {
+            W = w; H = h;
+            $('output_canvas').width = W; $('output_canvas').height = H;
+            grab.width = W; grab.height = H;
+            if (frame) frame.delete();
+            frame = new cv.Mat(H, W, cv.CV_8UC4);
+        }
+        function stop() {
+            generation++;
+            video.pause();
+            if (video.srcObject) { video.srcObject.getTracks().forEach(t => t.stop()); video.srcObject = null; }
+            kind = null;
+            $('btnSample').textContent = 'Play sample'; $('btnCam').textContent = 'Start camera';
+        }
+        async function startSample() {
+            stop();
+            const g = generation;
+            kind = 'sample'; $('btnSample').textContent = 'Stop';
+            $('dictSel').value = SAMPLE_DICT; initAruco();          // the sample shows original ArUco markers
+            Object.assign(stats, { frames: 0, framesWithMarker: 0, markers: 0 });
+            if (!video.src.endsWith(SAMPLE_URL) || video.readyState < 2) {
+                video.loop = true; video.src = SAMPLE_URL;
+                await new Promise((ok, fail) => { video.onloadeddata = ok; video.onerror = () => fail(new Error('cannot load ' + SAMPLE_URL)); });
             }
-            requestAnimationFrame(processFrame);
+            if (g !== generation) return;                           // stopped while loading
+            setSize(video.videoWidth, video.videoHeight);
+            lastTime = -1; video.currentTime = 0;
+            await video.play().catch(() => {});
+            nextFrame(() => loop(g));
+        }
+        async function startCamera() {
+            stop();
+            const g = generation;
+            kind = 'camera'; $('btnCam').textContent = 'Stop camera';
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+            } catch (e) { if (g === generation) stop(); $('info').textContent = 'Camera not available: ' + e.message; return; }
+            if (g !== generation) { stream.getTracks().forEach(t => t.stop()); return; }   // stopped while asking
+            video.removeAttribute('src'); video.loop = false; video.srcObject = stream;
+            await video.play();
+            const s = Math.min(1, 640 / video.videoWidth);        // process at most 640 px wide
+            setSize(Math.round(video.videoWidth * s), Math.round(video.videoHeight * s));
+            nextFrame(() => loop(g));
+        }
+        // copies the current video picture into `frame`; false when there is no new picture yet
+        function grabFrame() {
+            if (kind === 'sample') { if (video.currentTime === lastTime) return false; lastTime = video.currentTime; }
+            grabCtx.drawImage(video, 0, 0, W, H);
+            frame.data.set(grabCtx.getImageData(0, 0, W, H).data);
+            return true;
+        }
+        function step() {
+            if (!kind || !grabFrame()) return false;
+            process(frame);
+            frameCount++;
+            return true;
+        }
+        // requestAnimationFrame, with a timer as fallback: rAF does not fire at all in hidden or background tabs
+        function nextFrame(cb) {
+            let done = false;
+            const run = () => { if (!done) { done = true; cb(); } };
+            requestAnimationFrame(run); setTimeout(run, 40);
+        }
+        function loop(g) {
+            if (g !== generation || !kind) return;          // stopped, or a newer source was started
+            step();
+            nextFrame(() => loop(g));
         }
 
-        processFrame();
-    }
-</script>
+        // ---------- ArUco ----------
+        // OpenCV >= 4.7 moved ArUco from contrib into the main objdetect module, so the standard opencv.js
+        // build includes it. The API is class based: cv.aruco_ArucoDetector.
+        let detector = null, rgb, corners, ids, rejected;
+        function initAruco() {
+            if (detector) detector.delete();
+            const dictionary = cv.getPredefinedDictionary(cv[$('dictSel').value]);
+            const parameters = new cv.aruco_DetectorParameters();
+            const refineParameters = new cv.aruco_RefineParameters(10, 3, true);
+            detector = new cv.aruco_ArucoDetector(dictionary, parameters, refineParameters);
+            dictionary.delete(); parameters.delete(); refineParameters.delete();   // the detector keeps copies
+        }
+        // detects markers in an RGBA Mat and returns the RGB image with the markers drawn
+        function detectAruco(rgba) {
+            cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);   // drawDetectedMarkers needs 1 or 3 channels
+            detector.detectMarkers(rgb, corners, ids, rejected);
+            if (ids.rows > 0) cv.drawDetectedMarkers(rgb, corners, ids);
+            return Array.from(ids.data32S.slice(0, ids.rows));
+        }
+
+        const stats = { frames: 0, framesWithMarker: 0, markers: 0 };
+        function process(frame) {
+            const found = detectAruco(frame);   // all Mats are allocated once and reused
+            cv.imshow('output_canvas', rgb);
+            stats.frames++; if (found.length) stats.framesWithMarker++; stats.markers += found.length;
+            $('info').textContent = (found.length ? 'ids: ' + found.join(', ') : 'no markers') +
+                `\n${$('dictSel').value}   frames with a marker: ${stats.framesWithMarker} / ${stats.frames}`;
+            window.__debug = { frames: frameCount + 1, ids: found, ...stats, source: kind };
+        }
+        // Test hook: process frame i of the sample video exactly once (seek + detect), independent of playback speed.
+        window.__sampleFrame = async i => {
+            if (kind !== 'sample') await startSample();
+            video.pause();
+            await new Promise(ok => { video.onseeked = ok; video.currentTime = (i + 0.5) / SAMPLE_FPS; });
+            step();
+            return window.__debug.ids;
+        };
+
+        window.Module = {
+            onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                for (const d of DICTS) if (cv[d] !== undefined) $('dictSel').add(new Option(d, d));
+                $('dictSel').value = 'DICT_4X4_100';                 // the printable markers
+                rgb = new cv.Mat();
+                corners = new cv.MatVector();   // one 1x4 CV_32FC2 Mat per marker
+                ids = new cv.Mat();             // N x 1 CV_32S
+                rejected = new cv.MatVector();  // candidates that were square but did not decode
+                initAruco();
+                setSize(W, H);
+                ['btnSample', 'btnCam'].forEach(id => $(id).disabled = false);
+            }
+        };
+        $('dictSel').onchange = () => { initAruco(); Object.assign(stats, { frames: 0, framesWithMarker: 0, markers: 0 }); };
+        $('btnSample').onclick = () => kind === 'sample' ? stop() : startSample();
+        $('btnCam').onclick = () => kind === 'camera' ? stop() : startCamera();
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
 
 </html>

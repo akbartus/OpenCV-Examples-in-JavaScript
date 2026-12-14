@@ -1,64 +1,171 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
-    <title>Example of Reading a QR Code in OpenCV.js</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QR code reading (camera) · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
 </head>
 
 <body>
-    <video id="video" width="500" height="350" autoplay></video>
-    <canvas id="result" width="500" height="350"></canvas>
-    <script type="text/javascript">
-        let displayVid;
-        let opencvjs = document.createElement("script");
-        opencvjs.setAttribute("src", "https://docs.opencv.org/4.6.0/opencv.js");
-        opencvjs.onload = function () {
-            cv['onRuntimeInitialized'] = () => {
-                onOpenCvReady();
-            };
+    <h1>QR code reading in live video</h1>
+    <p class="lead">The QR detector runs on every frame: it finds the code's finder patterns, rectifies the code and
+        decodes it. Point the camera at a QR code, or play the sample (a real hand-held camera clip of a printed code).</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <button id="btnSample" disabled>Play sample</button>
+        <button id="btnCam" disabled>Start camera</button>
+    </div>
+    <figure>
+        <canvas id="result" width="640" height="480"></canvas>
+        <figcaption>Camera / sample video with the detected code (green: decoded, yellow: found but not decoded).
+            Sample video: <code>media/test.mp4</code> from
+            <a href="https://github.com/TemugeB/QR_code_orientation_OpenCV">TemugeB/QR_code_orientation_OpenCV</a>,
+            Copyright (c) 2021 Temuge Batpurev, MIT License; re-encoded to H.264.</figcaption>
+    </figure>
+    <pre id="info"></pre>
+
+    <script>
+        /* ---------------------------------------------------------------------------------
+         * Pipeline per frame:  video frame -> RGBA Mat -> QRCodeDetector.detectAndDecode -> draw corners.
+         *
+         * Frame sources (both fill the same RGBA Mat `frame`):
+         *   - the sample video: a real 640x480 camera clip of a printed QR code (5.7 s)
+         *   - your camera (getUserMedia)
+         * Each source button is a toggle: click once to start, again to stop.
+         * --------------------------------------------------------------------------------- */
+        const $ = id => document.getElementById(id);
+        const SAMPLE_URL = 'qr_sheet.mp4', SAMPLE_FPS = 30;
+        let W = 640, H = 480, frame = null, decodedFrames = 0, foundFrames = 0, frameCount = 0;
+
+        // ---------- frame sources ----------
+        const video = document.createElement('video');   // shared by the sample and the camera
+        video.muted = true; video.playsInline = true;
+        const grab = document.createElement('canvas');
+        const grabCtx = grab.getContext('2d', { willReadFrequently: true });
+        let kind = null, generation = 0, lastTime = -1;
+
+        function setSize(w, h) {
+            W = w; H = h;
+            $('result').width = W; $('result').height = H;
+            grab.width = W; grab.height = H;
+            if (frame) frame.delete();
+            frame = new cv.Mat(H, W, cv.CV_8UC4);
         }
-        document.body.appendChild(opencvjs);
-
-
-        function onOpenCvReady() {
-            const video = document.getElementById("video");
-            const canvas = document.getElementById("result");
-            const ctx = canvas.getContext("2d");
-
-            navigator.mediaDevices.getUserMedia({ video: true })
-                .then(function (stream) {
-                    video.srcObject = stream;
-                    video.play();
-                    displayVid = setInterval(captureFrame, 1000 / 30);
-                })
-                .catch(function (err) {
-                    console.log("An error occurred: " + err);
-                });
-
-            function captureFrame() {
-                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-                let cvImg = cv.imread(canvas);
-                let qcd = new cv.QRCodeDetector();
-
-                let qrCode = new cv.Mat();
-                let points = new cv.Mat();
-                let straightQrCode = new cv.Mat();
-
-                let retval = qcd.detectAndDecode(cvImg);
-                console.log(retval);
-
-                cv.putText(cvImg, retval, new cv.Point(10, 20), cv.FONT_HERSHEY_SIMPLEX, 0.5, new cv.Scalar(0, 255, 0, 255), 1, cv.LINE_AA);
-
-                cv.imshow('result', cvImg);
-
-                cvImg.delete();
-                qcd.delete();
-                qrCode.delete();
-                points.delete();
-                straightQrCode.delete();
+        function stop() {
+            generation++;
+            video.pause();
+            if (video.srcObject) { video.srcObject.getTracks().forEach(t => t.stop()); video.srcObject = null; }
+            kind = null;
+            $('btnSample').textContent = 'Play sample'; $('btnCam').textContent = 'Start camera';
+        }
+        function resetStats() { decodedFrames = foundFrames = frameCount = 0; }
+        async function startSample() {
+            stop();
+            const g = generation;
+            kind = 'sample'; $('btnSample').textContent = 'Stop';
+            resetStats();
+            if (!video.src.endsWith(SAMPLE_URL) || video.readyState < 2) {
+                video.loop = true; video.src = SAMPLE_URL;
+                await new Promise((ok, fail) => { video.onloadeddata = ok; video.onerror = () => fail(new Error('cannot load ' + SAMPLE_URL)); });
             }
+            if (g !== generation) return;                           // stopped while loading
+            setSize(video.videoWidth, video.videoHeight);
+            lastTime = -1; video.currentTime = 0;
+            await video.play().catch(() => {});
+            nextFrame(() => loop(g));
         }
+        async function startCamera() {
+            stop();
+            const g = generation;
+            kind = 'camera'; $('btnCam').textContent = 'Stop camera';
+            resetStats();
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+            } catch (e) { if (g === generation) stop(); $('info').textContent = 'Camera not available: ' + e.message; return; }
+            if (g !== generation) { stream.getTracks().forEach(t => t.stop()); return; }   // stopped while asking
+            video.removeAttribute('src'); video.loop = false; video.srcObject = stream;
+            await video.play();
+            const s = Math.min(1, 640 / video.videoWidth);        // process at most 640 px wide
+            setSize(Math.round(video.videoWidth * s), Math.round(video.videoHeight * s));
+            nextFrame(() => loop(g));
+        }
+        // copies the current video picture into `frame`; false when there is no new picture yet
+        function grabFrame() {
+            if (kind === 'sample') { if (video.currentTime === lastTime) return false; lastTime = video.currentTime; }
+            grabCtx.drawImage(video, 0, 0, W, H);
+            frame.data.set(grabCtx.getImageData(0, 0, W, H).data);
+            return true;
+        }
+        // one frame; separate from loop() so it can also be driven by hand (e.g. from the console)
+        function step() {
+            if (!kind || !grabFrame()) return false;
+            process(frame);
+            return true;
+        }
+        // requestAnimationFrame, with a timer as fallback: rAF does not fire at all in hidden or background tabs
+        function nextFrame(cb) {
+            let done = false;
+            const run = () => { if (!done) { done = true; cb(); } };
+            requestAnimationFrame(run); setTimeout(run, 40);
+        }
+        function loop(g) {
+            if (g !== generation || !kind) return;          // stopped, or a newer source was started
+            step();
+            nextFrame(() => loop(g));
+        }
+
+        // ---------- QR ----------
+        // detectAndDecode finds the QR code's corners (finder patterns), rectifies it and decodes the bits.
+        let qcd, rgb, points, straight;
+        function readQr(src) {
+            if (!qcd) { qcd = new cv.QRCodeDetector(); rgb = new cv.Mat(); points = new cv.Mat(); straight = new cv.Mat(); }
+            cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB);
+            const text = qcd.detectAndDecode(rgb, points, straight);
+            // points: 4 corners (1x4 CV_32FC2) when a code was found
+            const found = points.rows * points.cols >= 4;
+            if (found) {
+                const p = points.data32F;
+                for (let i = 0; i < 4; i++) {
+                    const j = (i + 1) % 4;
+                    cv.line(src, new cv.Point(p[2 * i], p[2 * i + 1]), new cv.Point(p[2 * j], p[2 * j + 1]), text ? [52, 168, 83, 255] : [251, 188, 4, 255], 3);
+                }
+            }
+            return { text, found };
+        }
+
+        function process(frame) {
+            const { text, found } = readQr(frame);   // one detector object, reused
+            cv.imshow('result', frame);
+            frameCount++; if (found) foundFrames++; if (text) decodedFrames++;
+            $('info').textContent = (text ? 'Decoded: ' + text : (found ? 'Code found, decoding failed' : 'No QR code in view')) +
+                `\nframes: ${frameCount}   code found: ${foundFrames}   decoded: ${decodedFrames}`;
+            window.__debug = { frames: frameCount, foundFrames, decodedFrames, text, source: kind };
+        }
+        // Test hook: process frame i of the sample video exactly once (seek + decode), independent of playback speed.
+        window.__sampleFrame = async i => {
+            if (kind !== 'sample') await startSample();
+            video.pause();
+            await new Promise(ok => { video.onseeked = ok; video.currentTime = (i + 0.5) / SAMPLE_FPS; });
+            step();
+            return window.__debug;
+        };
+
+        window.Module = {
+            onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                setSize(W, H);
+                ['btnSample', 'btnCam'].forEach(id => $(id).disabled = false);
+            }
+        };
+        $('btnSample').onclick = () => kind === 'sample' ? stop() : startSample();
+        $('btnCam').onclick = () => kind === 'camera' ? stop() : startCamera();
     </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

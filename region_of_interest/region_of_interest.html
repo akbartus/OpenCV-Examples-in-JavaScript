@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Region of interest (ROI) · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 360px; }
+        .row figure img, .row figure canvas { width: 100%; }
+    </style>
+</head>
+
+<body>
+    <h1>Region of interest (ROI)</h1>
+    <p class="lead"><code>mat.roi(rect)</code> returns a view of a rectangular part of an image without copying the
+        pixels. Processing only the ROI is faster and avoids false detections elsewhere. Change the rectangle
+        below; the blue box shows it on the input.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <label>x <input type="number" id="x" value="135" min="0"></label>
+        <label>y <input type="number" id="y" value="105" min="0"></label>
+        <label>width <input type="number" id="w" value="140" min="1"></label>
+        <label>height <input type="number" id="h" value="150" min="1"></label>
+    </div>
+    <div class="row">
+        <figure><canvas id="canvasInput"></canvas><figcaption>Input with the ROI rectangle</figcaption></figure>
+        <figure><canvas id="canvasOutput"></canvas><figcaption>src.roi(rect)</figcaption></figure>
+    </div>
+    <img src="ladybird.jpg" id="imgInput" alt="" hidden>
+
+    <p class="lead" style="font-size: 0.85em">Sample photo: <a href="https://commons.wikimedia.org/wiki/File:Coccinella_septempunctata_on_the_leaf_-_1.jpg">"Coccinella septempunctata on the leaf - 1"</a> by KKPCW (Kyu3), <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>, via Wikimedia Commons; resized.</p>
+    <script>
+        const $ = id => document.getElementById(id);
+        // cv.imread(<img>) uses the *displayed* size of the image (CSS may shrink it), so read the
+        // image at its natural size through an off-screen canvas instead.
+        function imreadNatural(im) {
+            const c = document.createElement('canvas');
+            c.width = im.naturalWidth; c.height = im.naturalHeight;
+            c.getContext('2d').drawImage(im, 0, 0);
+            return cv.imread(c);
+        }
+        // resolves when every <img> on the page has finished loading
+        const imagesLoaded = () => Promise.all([...document.images].map(im => im.complete ? 0 : new Promise(r => im.onload = im.onerror = r)));
+        let src;
+
+        function update() {
+            // keep the rectangle inside the image, otherwise roi() throws
+            const x = Math.max(0, Math.min(src.cols - 1, +$('x').value | 0));
+            const y = Math.max(0, Math.min(src.rows - 1, +$('y').value | 0));
+            const w = Math.max(1, Math.min(src.cols - x, +$('w').value | 0));
+            const h = Math.max(1, Math.min(src.rows - y, +$('h').value | 0));
+            const rect = new cv.Rect(x, y, w, h);
+            const roi = src.roi(rect);                 // a view: shares memory with src
+            cv.imshow('canvasOutput', roi);
+
+            const preview = src.clone();
+            cv.rectangle(preview, new cv.Point(x, y), new cv.Point(x + w - 1, y + h - 1), [26, 115, 232, 255], 2);
+            cv.imshow('canvasInput', preview);
+            window.__debug = { x, y, w, h, roiCols: roi.cols, roiRows: roi.rows };
+            roi.delete(); preview.delete();            // deleting a view does not free src's pixels
+        }
+
+        window.Module = {
+            async onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                await imagesLoaded();
+                src = imreadNatural($('imgInput'));    // 400 x 400
+                update();
+                ['x', 'y', 'w', 'h'].forEach(id => $(id).addEventListener('input', update));
+            }
+        };
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+
+</html>

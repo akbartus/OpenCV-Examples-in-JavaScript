@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RGB-D Processing · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        /* page-local styles */
+        .views { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; margin: 12px 0; }
+        .views figure { display: flex; }
+        .views canvas.main { width: 100%; }
+        canvas.legend { width: 100%; box-shadow: none; background: transparent; border-radius: 0; }
+        #frameTxt { font: 500 14px var(--mono); min-width: 9ch; }
+        #frame { width: 260px; }
+        #view3d { width: 100%; max-width: 1072px; height: 540px; border-radius: var(--radius);
+                  box-shadow: var(--elev-1); background: #101114; overflow: hidden; }
+        #view3d canvas { box-shadow: none; border-radius: 0; max-width: none; }
+        #traj { width: 100%; max-width: 640px; background: var(--surface); }
+        table.stats { border-collapse: collapse; font: 400 13px var(--mono); margin: 12px 0; }
+        table.stats th, table.stats td { border-bottom: 1px solid var(--outline); padding: 4px 10px; text-align: right; }
+        table.stats th:first-child, table.stats td:first-child { text-align: left; }
+        table.stats th { font-weight: 500; color: var(--on-surface-variant); }
+        .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -1px; }
+        figure.wide { display: flex; max-width: 1072px; }
+        .note { color: var(--on-surface-variant); font-size: 14px; max-width: 960px; }
+        .key { font: 500 13px var(--font); }
+        .key .gt { color: #188038; } .key .est { color: #e37400; }
+    </style>
+    <script type="importmap">
+        { "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        } }
+    </script>
+</head>
+<body>
+    <h1>RGB-D Processing</h1>
+    <p class="lead">A Kinect-style camera gives a colour image and, for every pixel, a distance. With the rgbd module of
+        OpenCV this page turns each depth map into a 3D point cloud, estimates surface normals, finds planes (desk,
+        walls, boxes), and tracks the camera through 120 frames of a real office sequence with dense photometric
+        visual odometry, checked against motion-capture ground truth.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <h3>1. Frame viewer</h3>
+    <div class="toolbar">
+        <label>Frame <input type="range" id="frame" min="0" max="119" value="0" disabled> <span id="frameTxt">0</span></label>
+        <button class="outlined" id="play" disabled>Play</button>
+        <label>Normals <select id="method">
+            <option value="FALS" selected>FALS</option>
+            <option value="SRI">SRI</option>
+            <option value="LINEMOD">LINEMOD</option>
+        </select></label>
+        <label>window <select id="win"><option>3</option><option selected>5</option><option>7</option></select></label>
+        <label><input type="checkbox" id="clean"> DepthCleaner</label>
+        <button class="outlined" id="bench" disabled>Time all methods</button>
+    </div>
+    <div class="toolbar">
+        <label>Planes: block (px) <input type="number" id="pBlock" min="10" max="80" step="5" value="30"></label>
+        <label>min pixels <input type="number" id="pMin" min="100" max="10000" step="100" value="900"></label>
+        <label>threshold (m) <input type="number" id="pThr" min="0.005" max="0.1" step="0.005" value="0.02"></label>
+        <label><input type="checkbox" id="pMerge" checked> merge coplanar entries</label>
+    </div>
+    <div class="views">
+        <figure><canvas class="main" id="cRgb" width="320" height="240"></canvas><figcaption>Colour image</figcaption></figure>
+        <figure><canvas class="main" id="cDepth" width="320" height="240"></canvas>
+            <canvas class="legend" id="cLegend" width="640" height="84"></canvas>
+            <figcaption>Depth, colour scale 0.5–4.5 m (black = no measurement)</figcaption></figure>
+        <figure><canvas class="main" id="cNormals" width="320" height="240"></canvas>
+            <figcaption>Normals: red = right, green = up, blue = towards the camera</figcaption></figure>
+        <figure><canvas class="main" id="cPlanes" width="320" height="240"></canvas><figcaption id="planeCap">Planes</figcaption></figure>
+    </div>
+    <table class="stats" id="planeTable"></table>
+    <pre id="frameInfo"></pre>
+    <pre id="benchOut"></pre>
+
+    <h3>2. Point cloud</h3>
+    <div class="toolbar">
+        <label><input type="radio" name="show" value="frame" checked> current frame</label>
+        <label><input type="radio" name="show" value="map" disabled> fused map (after odometry)</label>
+        <label>Colour <select id="colour">
+            <option value="rgb" selected>RGB</option>
+            <option value="normal">normal</option>
+            <option value="plane">plane</option>
+        </select></label>
+        <label><input type="checkbox" id="showTraj" checked> trajectories</label>
+        <button class="outlined" id="resetView">Reset view</button>
+    </div>
+    <figure class="wide"><div id="view3d"></div>
+        <figcaption>Drag to orbit, scroll to zoom, right-drag to pan. Everything is drawn in the motion-capture world frame
+        (z up): the current frame's cloud is placed with its ground-truth pose, so the desk stays put while you move the
+        slider. <span class="key"><span class="gt">Green</span>: ground-truth camera path, <span class="est">orange</span>:
+        path estimated by the odometry, white frustum: current frame.</span></figcaption></figure>
+
+    <h3>3. Visual odometry</h3>
+    <div class="toolbar">
+        <button id="runOdo" disabled>Run odometry</button>
+        <button class="outlined" id="stopOdo" disabled>Stop</button>
+        <label>Frame step <select id="step"><option>1</option><option selected>2</option><option>5</option></select></label>
+        <label>Fuse a cloud every <select id="fuse"><option>5</option><option selected>10</option><option>20</option></select> frames</label>
+        <label><input type="checkbox" id="cvInit"> start from the previous motion</label>
+        <label>Map poses <select id="mapPoses"><option value="est" selected>estimated</option><option value="gt">ground truth</option></select></label>
+    </div>
+    <figure><canvas id="traj" width="640" height="480"></canvas>
+        <figcaption>Top view of the camera path (world x/y, metres). <span class="key"><span class="gt">Green</span>: ground
+            truth, <span class="est">orange</span>: odometry; both start at the first frame's ground-truth pose.</span></figcaption></figure>
+    <table class="stats" id="odoTable"></table>
+    <p class="note">Each run is added to the table, so frame steps can be compared. Step 1 chains about 119 small motions
+        and drifts most; step 2 has half the links with motions the method still handles well; at step 5 the camera moves
+        on average 11 cm and 2° between processed frames (more in places), near the limit of the image pyramid, and a few pairs go wrong
+        or are rejected (more than 15 cm / 15° is reported as failure and counted as no motion here). Ticking
+        <i>start from the previous motion</i> passes the last estimate as initial guess (<code>compute(…, Rt, initRt)</code>),
+        which rescues most of those pairs at step 5 but slightly increases drift at steps 1 and 2 on this sequence.</p>
+    <pre id="odoInfo"></pre>
+
+    <h3>How it works</h3>
+    <p><b>Depth to 3D.</b> The depth PNGs store 16-bit integers (value / 5000 = metres). A browser canvas would squash them
+        to 8 bits, so the page reads the PNG file itself: it collects the IDAT chunks, inflates them with
+        <code>DecompressionStream('deflate')</code> and undoes the per-row PNG filters. <code>rgbd_rescaleDepth</code> turns the
+        integers into metres (0 becomes NaN = no measurement), and <code>rgbd_depthTo3d</code> back-projects every pixel
+        (u, v) with depth z through the pinhole model: X = (u − c<sub>x</sub>) z / f<sub>x</sub>, Y = (v − c<sub>y</sub>) z / f<sub>y</sub>,
+        Z = z. The result is an organised cloud: one 3D point per pixel, still laid out as an image, which is what makes the
+        next steps fast.</p>
+    <p><b>Normals.</b> A surface normal is the direction perpendicular to the surface at a point. <i>FALS</i> fits a local
+        plane to the points in a small window by least squares, using precomputed per-pixel terms so that only box filters are
+        needed per frame; <i>SRI</i> works in spherical coordinates and differentiates the range image; both are from Badino et
+        al. (2011). <i>LINEMOD</i> works directly on the depth image and estimates the depth gradient in a window, ignoring
+        neighbours that jump in depth; it is the fastest and the roughest. The window size sets the smoothing.</p>
+    <p><b>Planes.</b> <code>rgbd_RgbdPlane</code> cuts the image into blocks, fits a plane to the points of each block and
+        keeps the blocks that are flat enough (RMS distance below the threshold). It then grows regions from the best block,
+        adding neighbouring blocks and pixels whose distance to the plane and whose normal agree, and refits the plane as it grows,
+        in the spirit of Poppinga et al. (2008). Regions smaller than <i>min pixels</i> are dropped. Because growth goes block by
+        block, one physical surface can come out as two entries; the optional merge joins entries whose normals differ by less than
+        5° and whose offsets differ by less than 3 cm. Each plane is <i>a x + b y + c z + d = 0</i> in camera coordinates
+        (unit normal, metres); the table also says whether it is horizontal or vertical in the world, using the ground-truth pose.</p>
+    <p><b>Dense photometric odometry.</b> <code>rgbd_RgbdOdometry</code> follows Steinbrücker, Sturm and Cremers (2011): instead
+        of matching a few keypoints, it uses every pixel with a usable depth and a strong enough image gradient. Each such pixel of
+        the first frame is lifted to 3D with its depth, moved by a candidate rigid motion (6 parameters), projected into the second
+        frame, and its brightness compared with what the second image shows there. The motion that minimises the sum of squared
+        brightness differences is found by Gauss–Newton steps on an image pyramid (coarse to fine), so larger motions are caught at
+        low resolution and refined at full resolution. Output is the 4×4 transform Rt with X<sub>dst</sub> = Rt · X<sub>src</sub>.
+        Chaining gives the trajectory: T<sub>world←k+1</sub> = T<sub>world←k</sub> · Rt<sup>−1</sup>. Errors add up (drift),
+        because nothing ties later frames back to earlier ones; a larger frame step means fewer links in the chain but larger,
+        harder motions per link. The default maximum depth of 4 m is too short for this room (the wall is further away), so the
+        page uses 8 m.</p>
+    <p><b>Error measures.</b> ATE (absolute trajectory error) here is the RMS distance between estimated and ground-truth camera
+        positions over the processed frames, with both trajectories pinned to the first frame's ground-truth pose and no further
+        alignment. End drift is the position and orientation error at the last processed frame. RPE is the error of each frame-to-frame
+        motion on its own. Ground truth is a motion-capture system; TUM poses are camera-to-world (tx ty tz, qx qy qz qw).</p>
+    <h3>References</h3>
+    <ul class="note">
+        <li>F. Steinbrücker, J. Sturm, D. Cremers, "Real-time visual odometry from dense RGB-D images", ICCV Workshops 2011.</li>
+        <li>H. Badino, D. Huber, Y. Park, T. Kanade, "Fast and accurate computation of surface normals from range images", ICRA 2011.</li>
+        <li>S. Hinterstoisser et al., "Multimodal templates for real-time detection of texture-less objects in heavily cluttered scenes", ICCV 2011.</li>
+        <li>K. Poppinga, S. Schwertfeger, A. Birk, N. Vaskevicius, "Fast plane detection and polygonalization in noisy 3D range images", IROS 2008.</li>
+        <li>J. Sturm, N. Engelhard, F. Endres, W. Burgard, D. Cremers, "A Benchmark for the Evaluation of RGB-D SLAM Systems", IROS 2012.</li>
+    </ul>
+    <p class="credit">Data set: a 120-frame subset (320×240, every 2nd frame) of <code>rgbd_dataset_freiburg3_long_office_household</code>
+        from the <a href="https://cvg.cit.tum.de/data/datasets/rgbd-dataset">TUM RGB-D benchmark</a>, Computer Vision Group, TU Munich,
+        licensed under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>; resized from 640×480 (see
+        <a href="DATA.md">DATA.md</a> for all changes). Source paper: J. Sturm, N. Engelhard, F. Endres, W. Burgard and D. Cremers,
+        "A Benchmark for the Evaluation of RGB-D SLAM Systems", Proc. IROS 2012.</p>
+    <p class="credit">Code: OpenCV / opencv_contrib rgbd module (Apache-2.0 and BSD licences, see
+        <a href="../custom_opencv_build/README.md">custom_opencv_build/README.md</a>), three.js (MIT licence) from jsDelivr.</p>
+
+    <script src="../rapid_3d_tracking/opencv_rapid.js"></script>
+    <script type="module">
+    /* =====================================================================================
+     * RGB-D processing with the rgbd module of the custom OpenCV.js build
+     *
+     *  1. Load     JPEG colour frame + 16-bit depth PNG (decoded here, no 8-bit canvas round trip).
+     *  2. Depth    rgbd_rescaleDepth (-> metres, NaN = missing), optional rgbd_DepthCleaner.
+     *  3. 3D       rgbd_depthTo3d: organised point cloud, one point per pixel.
+     *  4. Normals  rgbd_RgbdNormals (FALS / SRI on points, LINEMOD on depth).
+     *  5. Planes   rgbd_RgbdPlane: label image (255 = none) + plane coefficients.
+     *  6. Odometry rgbd_RgbdOdometry between frames k and k+step, chained into a trajectory,
+     *              compared with the motion-capture ground truth; every Nth cloud is fused into a map.
+     * ===================================================================================== */
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+    const $ = id => document.getElementById(id);
+    const W = 320, H = 240, NPIX = W * H;
+    // yield to the event loop without timers (timers are throttled in background tabs)
+    const yieldUI = () => new Promise(r => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); });
+    const DMIN = 0.5, DMAX = 4.5;                 // depth colour map range (m)
+    const PALETTE = [[66,133,244],[234,67,53],[251,188,4],[52,168,83],[171,71,188],[0,172,193],[255,112,67],[158,157,36],
+                     [92,107,192],[240,98,146],[0,137,123],[121,85,72],[124,179,66],[255,167,38],[41,182,246],[194,24,91]];
+
+    let F, K, SCALE, odom, cleaner;
+    const normalsByKey = {};                      // cached RgbdNormals objects (they precompute per-pixel tables)
+
+    // ---------- 1. loading ---------------------------------------------------------------
+    // 16-bit greyscale PNG -> Uint16Array (big-endian samples, PNG filters 0-4, non-interlaced only)
+    async function decodePNG16(url) {
+        const b = new Uint8Array(await (await fetch(url)).arrayBuffer()), dv = new DataView(b.buffer);
+        let p = 8, w, h, bitDepth, colorType, interlace; const idat = [];
+        while (p < b.length) {
+            const len = dv.getUint32(p), type = String.fromCharCode(...b.subarray(p + 4, p + 8));
+            if (type === 'IHDR') { w = dv.getUint32(p + 8); h = dv.getUint32(p + 12); bitDepth = b[p + 16]; colorType = b[p + 17]; interlace = b[p + 20]; }
+            else if (type === 'IDAT') idat.push(b.subarray(p + 8, p + 8 + len));
+            else if (type === 'IEND') break;
+            p += 12 + len;
+        }
+        if (bitDepth !== 16 || colorType !== 0 || interlace !== 0) throw new Error(url + ': expected a 16-bit greyscale, non-interlaced PNG');
+        // IDAT = one zlib stream; DecompressionStream('deflate') is zlib-wrapped deflate
+        const raw = new Uint8Array(await new Response(new Blob(idat).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
+        const stride = 2 * w, out = new Uint16Array(w * h);
+        let prev = new Uint8Array(stride), cur = new Uint8Array(stride);
+        for (let y = 0; y < h; y++) {
+            const o = y * (stride + 1), f = raw[o];
+            for (let x = 0; x < stride; x++) {
+                const a = x >= 2 ? cur[x - 2] : 0, up = prev[x], c = x >= 2 ? prev[x - 2] : 0;
+                let pr = 0;
+                if (f === 1) pr = a; else if (f === 2) pr = up; else if (f === 3) pr = (a + up) >> 1;
+                else if (f === 4) { const q = a + up - c, pa = Math.abs(q - a), pb = Math.abs(q - up), pc = Math.abs(q - c); pr = pa <= pb && pa <= pc ? a : pb <= pc ? up : c; }
+                cur[x] = (raw[o + 1 + x] + pr) & 255;
+            }
+            for (let x = 0; x < w; x++) out[y * w + x] = (cur[2 * x] << 8) | cur[2 * x + 1];
+            [prev, cur] = [cur, prev];
+        }
+        return out;
+    }
+    const loadImage = src => new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('cannot load ' + src)); im.src = src; });
+    const cache = [];
+    function getFrame(i) {   // { img, depth: Uint16Array } (promise, cached)
+        if (!cache[i]) cache[i] = Promise.all([loadImage(F.frames[i].rgb), decodePNG16(F.frames[i].depth)]).then(([img, depth]) => ({ img, depth }));
+        return cache[i];
+    }
+    const scratch = document.createElement('canvas'); scratch.width = W; scratch.height = H;
+    const sctx = scratch.getContext('2d', { willReadFrequently: true });
+    // OpenCV Mats of a frame: rgba (8UC4), gray (8UC1), dm (32FC1 metres, NaN = missing). Caller deletes.
+    function frameMats(fr, clean, t = {}) {
+        sctx.drawImage(fr.img, 0, 0);
+        const rgba = cv.imread(scratch), gray = new cv.Mat();
+        cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+        const d16 = new cv.Mat(H, W, cv.CV_16UC1); d16.data16U.set(fr.depth);
+        let dm = new cv.Mat();
+        cv.rgbd_rescaleDepth(d16, cv.CV_32F, dm, SCALE); d16.delete();
+        if (clean) {
+            const t0 = performance.now(), o = new cv.Mat();
+            cleaner.apply(dm, o); dm.delete(); dm = o; t.clean = performance.now() - t0;
+        }
+        return { rgba, gray, dm };
+    }
+
+    // ---------- pose helpers (4x4 row-major arrays) ---------------------------------------
+    function poseOf(i) {   // TUM: camera-to-world, t + unit quaternion (x, y, z, w)
+        const { t, q_xyzw } = F.frames[i].pose, n = Math.hypot(...q_xyzw), [x, y, z, w] = q_xyzw.map(v => v / n);
+        return [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), t[0],
+                2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w), t[1],
+                2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y), t[2], 0, 0, 0, 1];
+    }
+    const I4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    function mul(A, B) {
+        const C = new Array(16).fill(0);
+        for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) for (let k = 0; k < 4; k++) C[4 * i + j] += A[4 * i + k] * B[4 * k + j];
+        return C;
+    }
+    function inv(T) {   // rigid: [R t]^-1 = [R^T  -R^T t]
+        const R = [T[0], T[4], T[8], T[1], T[5], T[9], T[2], T[6], T[10]];
+        return [R[0], R[1], R[2], -(R[0] * T[3] + R[1] * T[7] + R[2] * T[11]),
+                R[3], R[4], R[5], -(R[3] * T[3] + R[4] * T[7] + R[5] * T[11]),
+                R[6], R[7], R[8], -(R[6] * T[3] + R[7] * T[7] + R[8] * T[11]), 0, 0, 0, 1];
+    }
+    const transOf = T => Math.hypot(T[3], T[7], T[11]);
+    const angleOf = T => Math.acos(Math.min(1, Math.max(-1, (T[0] + T[5] + T[10] - 1) / 2))) * 180 / Math.PI;
+    let GT = [];   // ground-truth poses (camera-to-world)
+
+    // ---------- 2-5. per-frame processing --------------------------------------------------
+    function normalsObj(method, win) {
+        const key = method + win;
+        if (!normalsByKey[key]) normalsByKey[key] = new cv.rgbd_RgbdNormals(H, W, cv.CV_32F, K, win, cv['RgbdNormals_RGBD_NORMALS_METHOD_' + method]);
+        return normalsByKey[key];
+    }
+    function computeNormals(method, win, pts, dm, normals) {   // LINEMOD takes the depth image, FALS/SRI the points
+        normalsObj(method, win).apply(method === 'LINEMOD' ? dm : pts, normals);
+    }
+    function mergePlanes(labels, co, merge) {
+        // orient every plane so that d >= 0 (normal faces the camera), count pixels
+        const pl = [];
+        for (let i = 0; i < co.rows; i++) {
+            let [a, b, c, d] = co.data32F.slice(4 * i, 4 * i + 4);
+            if (d < 0) { a = -a; b = -b; c = -c; d = -d; }
+            pl.push({ n: [a, b, c], d, px: 0 });
+        }
+        for (let p = 0; p < NPIX; p++) if (labels[p] !== 255) pl[labels[p]].px++;
+        const parent = pl.map((_, i) => i), find = i => parent[i] === i ? i : (parent[i] = find(parent[i]));
+        if (merge) for (let i = 0; i < pl.length; i++) for (let j = i + 1; j < pl.length; j++) {
+            const dot = pl[i].n[0] * pl[j].n[0] + pl[i].n[1] * pl[j].n[1] + pl[i].n[2] * pl[j].n[2];
+            if (dot > Math.cos(5 * Math.PI / 180) && Math.abs(pl[i].d - pl[j].d) < 0.03) parent[find(j)] = find(i);
+        }
+        const groups = {};
+        pl.forEach((p, i) => { const r = find(i); (groups[r] ||= { n: [0, 0, 0], d: 0, px: 0, parts: 0 });
+            const g = groups[r]; for (let k = 0; k < 3; k++) g.n[k] += p.n[k] * p.px; g.d += p.d * p.px; g.px += p.px; g.parts++; });
+        const list = Object.entries(groups).sort((a, b) => b[1].px - a[1].px);
+        const remap = new Uint8Array(256).fill(255);
+        const out = list.map(([r, g], k) => {
+            const len = Math.hypot(...g.n);
+            pl.forEach((_, i) => { if (find(i) === +r) remap[i] = k; });
+            return { n: g.n.map(v => v / len), d: g.d / len, px: g.px, parts: g.parts };
+        });
+        const L = new Uint8Array(NPIX);
+        for (let p = 0; p < NPIX; p++) L[p] = labels[p] === 255 ? 255 : remap[labels[p]];
+        return { labels: L, planes: out, raw: co.rows };
+    }
+
+    let view = null;   // last processed frame: { i, rgba, depth, pts, normals, labels, planes, t }
+    function processFrame(i, fr) {
+        const t = {}, method = $('method').value, win = +$('win').value;
+        const m = frameMats(fr, $('clean').checked, t);
+        const pts = new cv.Mat(), normals = new cv.Mat(), mask = new cv.Mat(), co = new cv.Mat();
+        let t0 = performance.now(); cv.rgbd_depthTo3d(m.dm, K, pts); t.to3d = performance.now() - t0;
+        t0 = performance.now(); computeNormals(method, win, pts, m.dm, normals); t.normals = performance.now() - t0;
+        // RgbdPlane uses the normals given; LINEMOD normals are rough, so planes always use FALS normals of the same window
+        let pn = normals;
+        if (method === 'LINEMOD') { pn = new cv.Mat(); computeNormals('FALS', win, pts, m.dm, pn); }
+        const plane = new cv.rgbd_RgbdPlane(cv.RgbdPlane_RGBD_PLANE_METHOD_DEFAULT, +$('pBlock').value, +$('pMin').value, +$('pThr').value);
+        t0 = performance.now(); plane.apply(pts, pn, mask, co); t.planes = performance.now() - t0;
+        const pm = mergePlanes(mask.data, co, $('pMerge').checked);
+        view = { i, method, rgba: m.rgba.data.slice(), depth: m.dm.data32F.slice(), pts: pts.data32F.slice(),
+                 normals: normals.data32F.slice(), ...pm, t };
+        if (pn !== normals) pn.delete();
+        [m.rgba, m.gray, m.dm, pts, normals, mask, co, plane].forEach(o => o.delete());
+    }
+
+    // ---------- drawing ---------------------------------------------------------------------
+    function depthColour(z) {   // own 5-stop blue -> green -> yellow -> red ramp
+        const S = [[13, 8, 135], [30, 136, 229], [53, 203, 130], [250, 200, 40], [220, 50, 32]];
+        const s = Math.min(1, Math.max(0, (z - DMIN) / (DMAX - DMIN))) * 4, k = Math.min(3, Math.floor(s)), f = s - k;
+        return [0, 1, 2].map(c => S[k][c] + f * (S[k + 1][c] - S[k][c]));
+    }
+    const normalColour = (nx, ny, nz) => nx === nx ? [(nx + 1) * 127.5, (1 - ny) * 127.5, (1 - nz) * 127.5] : [40, 40, 40];
+    function putPixels(id, fn) {
+        const c = $(id), g = c.getContext('2d'), im = g.createImageData(W, H), d = im.data;
+        for (let p = 0; p < NPIX; p++) { const [r, gg, b] = fn(p); d[4 * p] = r; d[4 * p + 1] = gg; d[4 * p + 2] = b; d[4 * p + 3] = 255; }
+        g.putImageData(im, 0, 0);
+    }
+    function drawLegend() {
+        const c = $('cLegend'), g = c.getContext('2d'), x0 = 16, x1 = c.width - 16;
+        g.clearRect(0, 0, c.width, c.height);
+        for (let x = x0; x <= x1; x++) { const [r, gg, b] = depthColour(DMIN + (x - x0) / (x1 - x0) * (DMAX - DMIN)); g.fillStyle = `rgb(${r},${gg},${b})`; g.fillRect(x, 4, 1, 20); }
+        g.fillStyle = getComputedStyle(document.body).color; g.font = '500 30px Roboto, sans-serif'; g.textAlign = 'center';
+        for (let z = DMIN; z <= DMAX + 1e-6; z += 0.5) {
+            const x = x0 + (z - DMIN) / (DMAX - DMIN) * (x1 - x0); g.fillRect(x - 1, 24, 3, z % 1 ? 8 : 14);
+            if (z % 1 === 0) g.fillText(z + ' m', Math.min(x1 - 30, Math.max(x0 + 30, x)), 72);
+        }
+    }
+    function planeKind(n, i) {   // orientation in the world (z up) via the ground-truth pose of frame i
+        const T = GT[i], nz = T[8] * n[0] + T[9] * n[1] + T[10] * n[2];
+        return Math.abs(nz) > 0.95 ? 'horizontal' : Math.abs(nz) < 0.2 ? 'vertical' : 'slanted';
+    }
+    function drawViews() {
+        const v = view, rgb = p => [v.rgba[4 * p], v.rgba[4 * p + 1], v.rgba[4 * p + 2]];
+        putPixels('cRgb', rgb);
+        putPixels('cDepth', p => v.depth[p] === v.depth[p] ? depthColour(v.depth[p]) : [0, 0, 0]);
+        putPixels('cNormals', p => normalColour(v.normals[3 * p], v.normals[3 * p + 1], v.normals[3 * p + 2]));
+        putPixels('cPlanes', p => {
+            const c = rgb(p), l = v.labels[p];
+            if (l === 255) return c.map(x => x * 0.45);
+            const q = PALETTE[l % PALETTE.length]; return c.map((x, k) => 0.4 * x + 0.6 * q[k]);
+        });
+        const merged = $('pMerge').checked && v.raw !== v.planes.length ? ` (${v.raw} before merging)` : '';
+        $('planeCap').textContent = `${v.planes.length} planes${merged}, ${(100 * v.planes.reduce((s, p) => s + p.px, 0) / NPIX).toFixed(0)} % of pixels`;
+        const f = x => (x < 0 ? '− ' : '+ ') + Math.abs(x).toFixed(3);
+        $('planeTable').innerHTML = '<tr><th>plane</th><th>pixels</th><th>equation (camera frame, metres)</th><th>in the world</th></tr>' +
+            v.planes.map((p, k) => `<tr><td><span class="swatch" style="background:rgb(${PALETTE[k % PALETTE.length]})"></span> ${k}${p.parts > 1 ? ` (${p.parts} merged)` : ''}</td>` +
+                `<td>${p.px}</td><td>${p.n[0].toFixed(3)} x ${f(p.n[1])} y ${f(p.n[2])} z ${f(p.d)} = 0</td><td>${planeKind(p.n, v.i)}</td></tr>`).join('');
+        let valid = 0; for (const z of v.depth) if (z === z) valid++;
+        const c = 120 * W + 160, t = v.t;
+        $('frameInfo').textContent =
+            `frame ${v.i}: ${valid} valid depth pixels (${(100 * valid / NPIX).toFixed(1)} %), centre pixel raw ${rawCentre} / ${SCALE} = ${v.depth[c].toFixed(4)} m\n` +
+            `${t.clean !== undefined ? `DepthCleaner ${t.clean.toFixed(1)} ms · ` : ''}depthTo3d ${t.to3d.toFixed(1)} ms · ` +
+            `normals ${v.method} ${t.normals.toFixed(1)} ms · RgbdPlane ${t.planes.toFixed(1)} ms` +
+            (v.method === 'LINEMOD' ? ' (planes use FALS normals)' : '');
+    }
+    let rawCentre = 0;
+
+    // ---------- three.js view ---------------------------------------------------------------
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    const scene = new THREE.Scene(), cam3 = new THREE.PerspectiveCamera(50, 16 / 9, 0.01, 100);
+    const controls = new OrbitControls(cam3, renderer.domElement);
+    controls.enableDamping = true;
+    scene.background = new THREE.Color(0x101114);
+    $('view3d').append(renderer.domElement);
+    function resize3D() {
+        const el = $('view3d'), w = el.clientWidth, h = el.clientHeight;
+        renderer.setPixelRatio(Math.min(2, devicePixelRatio)); renderer.setSize(w, h, false);
+        renderer.domElement.style.width = w + 'px'; renderer.domElement.style.height = h + 'px';
+        cam3.aspect = w / h; cam3.updateProjectionMatrix();
+    }
+    addEventListener('resize', resize3D); resize3D();
+    (function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, cam3); })();
+    // world (motion capture, z up) -> three.js (y up)
+    const w2t = (x, y, z) => [x, z, -y];
+    let cloudGroup = null, viewSet = false;
+    function transformPts(T, P, out, k, x, y, z) {
+        const X = T[0] * x + T[1] * y + T[2] * z + T[3], Y = T[4] * x + T[5] * y + T[6] * z + T[7], Z = T[8] * x + T[9] * y + T[10] * z + T[11];
+        out[k] = X; out[k + 1] = Z; out[k + 2] = -Y;
+    }
+    function frustum(T, s, color) {
+        const corner = (u, v) => { const x = (u - K.data64F[2]) / K.data64F[0] * s, y = (v - K.data64F[5]) / K.data64F[4] * s;
+            return new THREE.Vector3(...w2t(...[0, 1, 2].map(r => T[4 * r] * x + T[4 * r + 1] * y + T[4 * r + 2] * s + T[4 * r + 3]))); };
+        const c = new THREE.Vector3(...w2t(T[3], T[7], T[11])), q = [corner(0, 0), corner(W, 0), corner(W, H), corner(0, H)];
+        const seg = [c, q[0], c, q[1], c, q[2], c, q[3], q[0], q[1], q[1], q[2], q[2], q[3], q[3], q[0]];
+        return new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(seg), new THREE.LineBasicMaterial({ color }));
+    }
+    function pathLine(poses, color) {
+        const pts = poses.filter(Boolean).map(T => new THREE.Vector3(...w2t(T[3], T[7], T[11])));
+        return new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color }));
+    }
+    function pointsObj(pos, col, size) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+        geo.getAttribute('color').colorSpace = THREE.SRGBColorSpace;
+        return new THREE.Points(geo, new THREE.PointsMaterial({ size, vertexColors: true }));
+    }
+    function build3D() {
+        if (cloudGroup) { scene.remove(cloudGroup); cloudGroup.traverse(o => { o.geometry && o.geometry.dispose(); o.material && o.material.dispose(); }); }
+        cloudGroup = new THREE.Group(); scene.add(cloudGroup);
+        const mode = document.querySelector('input[name=show]:checked').value, colour = $('colour').value;
+        if (mode === 'map' && odo) {
+            const pos = [], col = [];
+            for (const f of odo.fused) {
+                const T = $('mapPoses').value === 'gt' ? GT[f.k] : odo.est[f.k], n = f.P.length / 3, out = new Float32Array(3 * n);
+                for (let j = 0; j < n; j++) transformPts(T, null, out, 3 * j, f.P[3 * j], f.P[3 * j + 1], f.P[3 * j + 2]);
+                for (const v of out) pos.push(v);
+                for (let j = 0; j < 3 * n; j++) col.push(f.C[j] / 255);
+            }
+            cloudGroup.add(pointsObj(pos, col, 0.012));
+        } else if (view) {
+            const v = view, T = GT[v.i], pos = [], col = [], tmp = [0, 0, 0];
+            for (let p = 0; p < NPIX; p++) {
+                const z = v.pts[3 * p + 2]; if (!(z > 0 && z < 6)) continue;
+                transformPts(T, null, tmp, 0, v.pts[3 * p], v.pts[3 * p + 1], z); pos.push(...tmp);
+                let c;
+                if (colour === 'normal') c = normalColour(v.normals[3 * p], v.normals[3 * p + 1], v.normals[3 * p + 2]);
+                else if (colour === 'plane') c = v.labels[p] === 255 ? [90, 90, 90] : PALETTE[v.labels[p] % PALETTE.length];
+                else c = [v.rgba[4 * p], v.rgba[4 * p + 1], v.rgba[4 * p + 2]];
+                col.push(c[0] / 255, c[1] / 255, c[2] / 255);
+            }
+            cloudGroup.add(pointsObj(pos, col, 0.01));
+        }
+        if ($('showTraj').checked) {
+            cloudGroup.add(pathLine(GT, 0x34a853));
+            if (odo) cloudGroup.add(pathLine(odo.est, 0xf29900));
+        }
+        if (view) cloudGroup.add(frustum(GT[view.i], 0.15, 0xffffff));
+        if (!viewSet) resetView();
+    }
+    function resetView() {   // look at the desk (median of frame 0's points) from behind/above the start of the path
+        viewSet = true;
+        const T0 = GT[0], c = new THREE.Vector3(...w2t(T0[3] + 1.6 * T0[2], T0[7] + 1.6 * T0[6], T0[11] + 1.6 * T0[10]));
+        controls.target.copy(c);
+        cam3.position.set(...w2t(T0[3] - 0.6 * T0[2], T0[7] - 0.6 * T0[6], T0[11] + 1.2));
+        controls.update();
+    }
+
+    // ---------- 6. odometry --------------------------------------------------------------------
+    let odo = null, stopFlag = false;
+    async function runOdometry() {
+        const step = +$('step').value, fuseEvery = +$('fuse').value, none = new cv.Mat();
+        stopFlag = false; $('runOdo').disabled = true; $('stopOdo').disabled = false;
+        const idx = []; for (let k = 0; k < F.frames.length; k += step) idx.push(k);
+        const est = []; est[0] = GT[0];
+        const fused = [], ms = [], rpeT = [], rpeR = [];
+        let fails = 0, lastFused = -1e9, lastM = null;
+        const useInit = $('cvInit').checked;
+        const fuse = (k, m) => {   // keep every 2nd pixel of every 2nd row, depth < 5 m, as camera-frame points
+            const pts = new cv.Mat(); cv.rgbd_depthTo3d(m.dm, K, pts);
+            const P = [], C = [], d = pts.data32F, c = m.rgba.data;
+            for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 2) {
+                const p = y * W + x, z = d[3 * p + 2]; if (!(z > 0 && z < 5)) continue;
+                P.push(d[3 * p], d[3 * p + 1], z); C.push(c[4 * p], c[4 * p + 1], c[4 * p + 2]);
+            }
+            pts.delete(); fused.push({ k, P: new Float32Array(P), C: new Uint8Array(C) }); lastFused = k;
+        };
+        odo = { step, idx, est, fused, done: 1 };
+        let prev = frameMats(await getFrame(0), false);
+        fuse(0, prev);
+        const tStart = performance.now();
+        for (let n = 1; n < idx.length && !stopFlag; n++) {
+            const k = idx[n], kp = idx[n - 1], cur = frameMats(await getFrame(k), false), Rt = new cv.Mat();
+            const t0 = performance.now();
+            // optional initial guess: the previous frame-to-frame motion (constant velocity)
+            const init = useInit && lastM ? cv.matFromArray(4, 4, cv.CV_64F, lastM) : null;
+            const ok = init ? odom.compute(prev.gray, prev.dm, none, cur.gray, cur.dm, none, Rt, init)
+                            : odom.compute(prev.gray, prev.dm, none, cur.gray, cur.dm, none, Rt);
+            ms.push(performance.now() - t0);
+            if (init) init.delete();
+            const M = ok ? Array.from(Rt.data64F) : I4;   // failure: assume no motion
+            if (!ok) fails++; else lastM = M;
+            est[k] = mul(est[kp], inv(M));                 // T_world<-k = T_world<-k-1 · Rt^-1
+            const E = mul(inv(mul(inv(GT[k]), GT[kp])), M); // relative error vs the ground-truth motion
+            rpeT.push(transOf(E)); rpeR.push(angleOf(E));
+            if (k - lastFused >= fuseEvery) fuse(k, cur);
+            Rt.delete(); [prev.rgba, prev.gray, prev.dm].forEach(o => o.delete()); prev = cur;
+            odo.done = n + 1;
+            if (n % 3 === 0) { $('status').textContent = `Odometry: pair ${n} / ${idx.length - 1}…`; drawTraj(); await yieldUI(); }
+        }
+        [prev.rgba, prev.gray, prev.dm, none].forEach(o => o.delete());
+        // metrics over the processed frames
+        const used = idx.slice(0, odo.done), last = used[used.length - 1];
+        const perr = used.map(k => Math.hypot(est[k][3] - GT[k][3], est[k][7] - GT[k][7], est[k][11] - GT[k][11]));
+        const ate = Math.sqrt(perr.reduce((s, e) => s + e * e, 0) / perr.length);
+        const endR = angleOf(mul(inv(GT[last]), est[last]));
+        let len = 0; for (let n = 1; n < used.length; n++) len += Math.hypot(GT[used[n]][3] - GT[used[n - 1]][3], GT[used[n]][7] - GT[used[n - 1]][7], GT[used[n]][11] - GT[used[n - 1]][11]);
+        const rotTotal = angleOf(mul(inv(GT[0]), GT[last]));
+        const mean = a => a.reduce((s, x) => s + x, 0) / Math.max(1, a.length);
+        const res = { step, init: useInit, pairs: ms.length, fails, ateMM: 1000 * ate, endMM: 1000 * perr[perr.length - 1], endDeg: endR,
+            rpeMM: 1000 * mean(rpeT), rpeDeg: mean(rpeR), msPair: mean(ms), lenM: len, rotDeg: rotTotal, last,
+            totalS: (performance.now() - tStart) / 1000, stopped: stopFlag, fusedFrames: fused.length };
+        (window.__rgbd ||= { runs: [] }).runs.push(res);
+        history.push(res); drawTable();
+        $('odoInfo').textContent = `step ${step}: frames 0 → ${last} (${res.pairs} pairs${stopFlag ? ', stopped' : ''}), ${fails} failed pair(s) (counted as no motion)\n` +
+            `ATE RMSE ${res.ateMM.toFixed(1)} mm · end drift ${res.endMM.toFixed(1)} mm / ${endR.toFixed(2)}° over ${(1000 * len).toFixed(0)} mm / ${rotTotal.toFixed(1)}° of motion\n` +
+            `per pair: RPE ${res.rpeMM.toFixed(1)} mm / ${res.rpeDeg.toFixed(2)}°, RgbdOdometry.compute ${res.msPair.toFixed(1)} ms (total incl. loading ${res.totalS.toFixed(1)} s)\n` +
+            `map: ${fused.length} clouds fused`;
+        const mapRadio = document.querySelector('input[name=show][value=map]'); mapRadio.disabled = false; mapRadio.checked = true;
+        $('status').textContent = `Odometry done: ATE ${res.ateMM.toFixed(0)} mm`;
+        $('runOdo').disabled = false; $('stopOdo').disabled = true;
+        drawTraj(); build3D();
+    }
+    const history = [];
+    function drawTable() {
+        $('odoTable').innerHTML = '<tr><th>run</th><th>step</th><th>initial guess</th><th>pairs</th><th>failed</th><th>ATE RMSE</th><th>end drift</th><th>RPE / pair</th><th>ms / pair</th></tr>' +
+            history.map((r, i) => `<tr><td>${i + 1}</td><td>${r.step}</td><td>${r.init ? 'previous motion' : 'identity'}</td><td>${r.pairs}</td><td>${r.fails}</td><td>${r.ateMM.toFixed(1)} mm</td>` +
+                `<td>${r.endMM.toFixed(1)} mm / ${r.endDeg.toFixed(2)}°</td><td>${r.rpeMM.toFixed(1)} mm / ${r.rpeDeg.toFixed(2)}°</td><td>${r.msPair.toFixed(1)}</td></tr>`).join('');
+    }
+    function drawTraj() {
+        const c = $('traj'), g = c.getContext('2d'), pad = 40;
+        const all = GT.concat(odo ? odo.est.filter(Boolean) : []);
+        let x0 = Math.min(...all.map(T => T[3])), x1 = Math.max(...all.map(T => T[3])), y0 = Math.min(...all.map(T => T[7])), y1 = Math.max(...all.map(T => T[7]));
+        const s = Math.min((c.width - 2 * pad) / (x1 - x0 || 1), (c.height - 2 * pad) / (y1 - y0 || 1));
+        const ox = (c.width - s * (x1 - x0)) / 2, oy = (c.height - s * (y1 - y0)) / 2;
+        const P = T => [ox + (T[3] - x0) * s, c.height - (oy + (T[7] - y0) * s)];
+        const style = getComputedStyle(document.body);
+        g.clearRect(0, 0, c.width, c.height);
+        g.strokeStyle = style.getPropertyValue('--outline'); g.fillStyle = style.getPropertyValue('--on-surface-variant'); g.lineWidth = 1; g.font = '12px Roboto, sans-serif';
+        for (let gx = Math.ceil(x0 * 2 - 2) / 2; gx <= x1 + 1; gx += 0.5) { const [u] = P([0, 0, 0, gx, 0, 0, 0, 0]); if (u < 30 || u > c.width) continue; g.beginPath(); g.moveTo(u, 0); g.lineTo(u, c.height); g.stroke(); g.fillText(gx.toFixed(1), u + 2, c.height - 4); }
+        for (let gy = Math.ceil(y0 * 2 - 2) / 2; gy <= y1 + 1; gy += 0.5) { const [, v] = P([0, 0, 0, 0, 0, 0, 0, gy]); if (v < 0 || v > c.height - 20) continue; g.beginPath(); g.moveTo(0, v); g.lineTo(c.width, v); g.stroke(); g.fillText(gy.toFixed(1), 2, v - 2); }
+        const line = (poses, color, w) => { g.strokeStyle = color; g.lineWidth = w; g.beginPath(); poses.forEach((T, n) => { const [u, v] = P(T); n ? g.lineTo(u, v) : g.moveTo(u, v); }); g.stroke(); };
+        line(GT, '#34a853', 2.5);
+        if (odo) line(odo.idx.slice(0, odo.done).map(k => odo.est[k]), '#f29900', 2);
+        const [u0, v0] = P(GT[0]); g.fillStyle = '#34a853'; g.beginPath(); g.arc(u0, v0, 5, 0, 7); g.fill();
+        g.fillStyle = style.getPropertyValue('--on-surface'); g.fillText('start', u0 + 8, v0 + 4);
+        if (view) { const T = GT[view.i], [u, v] = P(T), d = [T[2], T[6]], n = Math.hypot(...d) || 1;   // viewing direction
+            g.strokeStyle = g.fillStyle; g.lineWidth = 1.5; g.beginPath(); g.arc(u, v, 4, 0, 7); g.moveTo(u, v); g.lineTo(u + 22 * d[0] / n, v - 22 * d[1] / n); g.stroke(); }
+    }
+
+    // ---------- viewer loop (one frame at a time, newest request wins) -----------------------------
+    let busy = false, pending = null;
+    async function show(i) {
+        if (busy) { pending = i; return; }
+        busy = true;
+        try {
+            const fr = await getFrame(i);
+            rawCentre = fr.depth[120 * W + 160];
+            processFrame(i, fr); drawViews(); drawTraj(); build3D();
+            $('frameTxt').textContent = `${i} / ${F.frames.length - 1}`;
+            getFrame(Math.min(F.frames.length - 1, i + 1));   // prefetch
+        } finally { busy = false; }
+        if (pending !== null) { const p = pending; pending = null; show(p); }
+    }
+    async function benchmark() {   // mean apply() time of each normals method over 12 frames (after one warm-up call)
+        $('bench').disabled = true; $('benchOut').textContent = 'Timing…';
+        const frames = []; for (let i = 0; i < F.frames.length; i += 10) frames.push(i);
+        const data = [];
+        for (const i of frames) { const m = frameMats(await getFrame(i), false), pts = new cv.Mat(); cv.rgbd_depthTo3d(m.dm, K, pts); data.push({ m, pts }); }
+        const win = +$('win').value, lines = [], res = {};
+        for (const method of ['FALS', 'SRI', 'LINEMOD']) {
+            const n = new cv.Mat(); let t = 0;
+            const first0 = performance.now(); const fresh = new cv.rgbd_RgbdNormals(H, W, cv.CV_32F, K, win, cv['RgbdNormals_RGBD_NORMALS_METHOD_' + method]);
+            fresh.apply(method === 'LINEMOD' ? data[0].m.dm : data[0].pts, n); const first = performance.now() - first0; fresh.delete();
+            for (const d of data) { const t0 = performance.now(); computeNormals(method, win, d.pts, d.m.dm, n); t += performance.now() - t0; }
+            n.delete(); res[method] = { mean: t / data.length, first };
+            lines.push(`${method.padEnd(8)} ${(t / data.length).toFixed(2)} ms per frame (first call incl. setup ${first.toFixed(1)} ms)`);
+            await yieldUI();
+        }
+        data.forEach(d => { [d.m.rgba, d.m.gray, d.m.dm, d.pts].forEach(o => o.delete()); });
+        (window.__rgbd ||= { runs: [] }).normals = res;
+        $('benchOut').textContent = `Normals, window ${win}, ${frames.length} frames (0, 10, …, 110), 320×240:\n` + lines.join('\n');
+        $('bench').disabled = false;
+    }
+
+    // ---------- UI wiring ---------------------------------------------------------------------
+    let playing = false;
+    $('frame').oninput = () => show(+$('frame').value);
+    ['method', 'win', 'clean', 'pBlock', 'pMin', 'pThr', 'pMerge'].forEach(id => $(id).onchange = () => show(+$('frame').value));
+    ['colour', 'showTraj', 'mapPoses'].forEach(id => $(id).onchange = build3D);
+    document.querySelectorAll('input[name=show]').forEach(r => r.onchange = build3D);
+    $('resetView').onclick = resetView;
+    $('bench').onclick = () => benchmark().catch(e => { $('benchOut').textContent = 'Error: ' + (e.message || e); $('bench').disabled = false; });
+    $('runOdo').onclick = () => runOdometry().catch(e => { console.error(e); $('status').textContent = 'Odometry failed: ' + (e.message || e); $('runOdo').disabled = false; });
+    $('stopOdo').onclick = () => { stopFlag = true; };
+    $('play').onclick = async () => {
+        playing = !playing; $('play').textContent = playing ? 'Pause' : 'Play';
+        while (playing) {
+            const i = (+$('frame').value + 1) % F.frames.length; $('frame').value = i;
+            await show(i); await new Promise(r => requestAnimationFrame(() => r()));
+        }
+    };
+    drawLegend();
+
+    window.cv = await window.cv;   // the custom build exports a Promise
+    F = await (await fetch('frames.json')).json();
+    SCALE = F.depth_scale;
+    const k = F.intrinsics;
+    K = cv.matFromArray(3, 3, cv.CV_64F, [k.fx, 0, k.cx, 0, k.fy, k.cy, 0, 0, 1]);
+    GT = F.frames.map((_, i) => poseOf(i));
+    odom = new cv.rgbd_RgbdOdometry(K, 0, 8);   // minDepth 0, maxDepth 8 m (the 4 m default fails in this room)
+    cleaner = new cv.rgbd_DepthCleaner(cv.CV_32F, 5, cv.DepthCleaner_DEPTH_CLEANER_NIL);
+    $('status').textContent = 'OpenCV.js is ready';
+    ['frame', 'play', 'bench', 'runOdo'].forEach(id => $(id).disabled = false);
+    await show(0);
+    window.rgbd = { show, runOdometry, benchmark, get view() { return view; }, get odo() { return odo; }, get odom() { return odom; }, decodePNG16, cam3, controls };   // for console testing
+    </script>
+</body>
+</html>

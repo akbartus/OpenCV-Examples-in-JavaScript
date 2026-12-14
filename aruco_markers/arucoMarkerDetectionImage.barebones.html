@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+<!-- ArUco marker detection on a still image, minimal version. Needs aruco_sheet_on_table.jpg next to this file
+     (DICT_4X4_100 markers rendered onto "Handcraft Vintage Wooden Table" by Markus Spiske, CC0, Wikimedia Commons). -->
+<head>
+<meta charset="utf-8">
+<title>ArUco markers (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    button { padding: 6px 18px; font-size: 15px; cursor: pointer; }
+    canvas { display: block; max-width: 100%; margin-top: 8px; }
+    pre { font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="img" src="aruco_sheet_on_table.jpg" style="display:none">
+<canvas id="out"></canvas>
+<pre id="info">Loading OpenCV.js...</pre>
+
+<script>
+var Module = { onRuntimeInitialized: async () => {
+    const img = document.getElementById('img');
+    await (img.complete ? null : new Promise(r => img.onload = r));
+
+    // 1. read the image (an <img> that is not CSS-scaled, so cv.imread gets its natural size)
+    const src = cv.imread(img);                      // RGBA
+    const rgb = new cv.Mat();
+    cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB);        // the detector and the drawing need 1 or 3 channels
+
+    // 2. build the detector: which dictionary the markers were printed from (4x4 bits, ids 0-99)
+    const dictionary = cv.getPredefinedDictionary(cv.DICT_4X4_100);
+    const params = new cv.aruco_DetectorParameters();
+    const refine = new cv.aruco_RefineParameters(10, 3, true);
+    const detector = new cv.aruco_ArucoDetector(dictionary, params, refine);
+
+    // 3. detect: threshold, find square contours, read the bit grid, look it up in the dictionary
+    const corners = new cv.MatVector();   // one 1x4 point Mat per marker
+    const ids = new cv.Mat();             // N x 1, int32
+    const rejected = new cv.MatVector();  // squares that did not decode
+    detector.detectMarkers(rgb, corners, ids, rejected);
+
+    // 4. draw outlines + ids and print what was found
+    if (ids.rows > 0) cv.drawDetectedMarkers(rgb, corners, ids);
+    cv.imshow('out', rgb);
+    const found = Array.from(ids.data32S.slice(0, ids.rows));
+    document.getElementById('info').textContent = `Found ${found.length} marker(s): ids ${found.join(', ')}`;
+
+    // 5. free every Mat / object we created
+    [src, rgb, dictionary, params, refine, detector, corners, ids, rejected].forEach(m => m.delete());
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

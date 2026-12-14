@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html>
+<!-- Lane line detection, minimal version. Needs solidWhiteRight.mp4 next to this file (or solidYellowLeft.mp4). -->
+<head>
+<meta charset="utf-8">
+<title>Lane tracking (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    button { padding: 6px 18px; font-size: 15px; cursor: pointer; }
+    canvas { display: block; max-width: 100%; margin-top: 8px; }
+    pre { font-size: 14px; }
+</style>
+</head>
+<body>
+<button id="play" disabled>Play</button>
+<canvas id="out"></canvas>
+<video id="video" src="solidWhiteRight.mp4" muted playsinline loop style="display:none"></video>
+<!-- Camera instead: VIDEO.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+     VIDEO.play(); (the road must fill the lower half of the picture) -->
+
+<script>
+const VIDEO = document.getElementById('video');
+let W, H, kernel, src, rgb, hls, white, yellow, color, gray, edges, roi, lines, wLo, wHi, yLo, yHi, ctx;
+
+var Module = { onRuntimeInitialized: async () => {
+    await new Promise(r => VIDEO.readyState >= 2 ? r() : (VIDEO.onloadeddata = r));
+    W = VIDEO.videoWidth; H = VIDEO.videoHeight;
+    [rgb, hls, white, yellow, color, gray, edges, lines] = [...Array(8)].map(() => new cv.Mat());
+    src = new cv.Mat(H, W, cv.CV_8UC4); kernel = cv.Mat.ones(5, 5, cv.CV_8U);
+    // HLS ranges (OpenCV hue 0-179): white = very light; yellow = hue 10-40 and saturated
+    wLo = new cv.Mat(H, W, cv.CV_8UC3, [0, 200, 0, 0]);   wHi = new cv.Mat(H, W, cv.CV_8UC3, [180, 255, 255, 0]);
+    yLo = new cv.Mat(H, W, cv.CV_8UC3, [10, 60, 90, 0]);  yHi = new cv.Mat(H, W, cv.CV_8UC3, [40, 230, 255, 0]);
+    // region of interest: a trapezoid in front of the car (255 inside, 0 outside)
+    roi = cv.Mat.zeros(H, W, cv.CV_8UC1);
+    const poly = cv.matFromArray(4, 1, cv.CV_32SC2, [0.05 * W, 0.97 * H, 0.44 * W, 0.62 * H, 0.57 * W, 0.62 * H, 0.98 * W, 0.97 * H].map(Math.round));
+    const pv = new cv.MatVector(); pv.push_back(poly);
+    cv.fillPoly(roi, pv, new cv.Scalar(255));
+    pv.delete(); poly.delete();
+    const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    document.getElementById('play').disabled = false;
+} };
+
+// Least-squares line x = a*y + b through the segment end points, drawn from the ROI bottom to its top.
+function drawSide(segs, colour) {
+    if (!segs.length) return;
+    let n = 0, sy = 0, sx = 0, syy = 0, sxy = 0;
+    for (const [x1, y1, x2, y2] of segs) for (const [x, y] of [[x1, y1], [x2, y2]]) { n++; sy += y; sx += x; syy += y * y; sxy += x * y; }
+    const a = (n * sxy - sy * sx) / (n * syy - sy * sy), b = (sx - a * sy) / n;
+    const y0 = 0.97 * H, y1 = 0.62 * H;
+    cv.line(src, new cv.Point(a * y0 + b, y0), new cv.Point(a * y1 + b, y1), colour, 8);
+}
+
+function processFrame() {
+    ctx.drawImage(VIDEO, 0, 0, W, H);
+    src.data.set(ctx.getImageData(0, 0, W, H).data);
+    // 1. colour mask: white OR yellow pixels (in HLS), grown a little
+    cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB);
+    cv.cvtColor(rgb, hls, cv.COLOR_RGB2HLS);
+    cv.inRange(hls, wLo, wHi, white);
+    cv.inRange(hls, yLo, yHi, yellow);
+    cv.bitwise_or(white, yellow, color);
+    cv.dilate(color, color, kernel);
+    // 2. edges: gray -> blur -> Canny
+    cv.cvtColor(rgb, gray, cv.COLOR_RGB2GRAY);
+    cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
+    cv.Canny(gray, edges, 50, 150);
+    // 3. keep edges that are lane-coloured AND inside the road trapezoid
+    cv.bitwise_and(edges, color, edges);
+    cv.bitwise_and(edges, roi, edges);
+    // 4. probabilistic Hough transform: straight segments (rho 1 px, theta 1 deg, votes, min length, max gap)
+    cv.HoughLinesP(edges, lines, 1, Math.PI / 180, 15, 25, 60);
+    // 5. split by slope: left lane rises to the right (negative slope in image coords), right lane the opposite;
+    //    drop near-horizontal segments
+    const left = [], right = [], d = lines.data32S;
+    for (let i = 0; i < lines.rows; i++) {
+        const s = [d[4 * i], d[4 * i + 1], d[4 * i + 2], d[4 * i + 3]];
+        const slope = (s[3] - s[1]) / (s[2] - s[0] || 1e-6), mid = (s[0] + s[2]) / 2;
+        if (slope < -0.45 && mid < 0.55 * W) left.push(s);
+        else if (slope > 0.45 && mid > 0.45 * W) right.push(s);
+    }
+    // 6. one fitted line per side
+    drawSide(left, [234, 67, 53, 255]);
+    drawSide(right, [66, 133, 244, 255]);
+    cv.imshow('out', src);
+    if (!VIDEO.paused) requestAnimationFrame(processFrame);
+}
+
+document.getElementById('play').onclick = () => {
+    if (VIDEO.paused) { VIDEO.play(); requestAnimationFrame(processFrame); document.getElementById('play').textContent = 'Stop'; }
+    else { VIDEO.pause(); document.getElementById('play').textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

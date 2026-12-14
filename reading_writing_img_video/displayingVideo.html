@@ -1,72 +1,104 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
-    <meta charset="utf-8">
-    <title>Displaying Video/WebCamera in OpenCV.js</title>
-    <script async src="https://docs.opencv.org/4.8.0/opencv.js" type="text/javascript"></script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Displaying video · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
 </head>
 
 <body>
-    <p id="status">OpenCV.js is loading...</p>
-    <div>
-        <video id="videoInput" width="400" height="250"></video>
-        <canvas id="canvasOutput"></canvas>
-        <div class="caption">canvasOutput</div>
+    <h1>Displaying video and camera frames</h1>
+    <p class="lead"><code>cv.VideoCapture(videoElement).read(mat)</code> copies the current frame of a
+        <code>&lt;video&gt;</code> into a Mat (the element's <code>width</code>/<code>height</code> attributes must
+        match the Mat). Each frame is converted to grayscale and shown on a canvas.</p>
+    <span id="status">Loading OpenCV.js…</span>
 
+    <div class="toolbar">
+        <button id="btnSample" disabled>Play sample video</button>
+        <button id="btnCam" disabled>Start camera</button>
     </div>
-    <script type="text/javascript">
-        /* Call Emscripten to get even onRunTimeInitialized. 
-        Otherwise it will throw an error if we want to smth that uses opencv */
-        let Module = {
+    <div class="row">
+        <figure><video id="videoInput" width="400" height="300" muted playsinline loop></video><figcaption>&lt;video&gt; element</figcaption></figure>
+        <figure><canvas id="canvasOutput" width="400" height="300"></canvas><figcaption>Processed with OpenCV (grayscale)</figcaption></figure>
+    </div>
+    <pre id="info"></pre>
+    <p class="credit">Sample video: <a href="https://commons.wikimedia.org/wiki/File:Goldfish_in_a_tank.webm">"Goldfish in a tank"</a>
+        by Jelene Morris, <a href="https://creativecommons.org/licenses/by/2.0/">CC BY 2.0</a>, via Wikimedia Commons;
+        cut to 10 s, re-encoded (H.264, no audio).</p>
+
+    <script>
+        const $ = id => document.getElementById(id);
+        const video = $('videoInput');
+        let src, dst, cap, timer = null, frames = 0;
+
+        window.Module = {
             onRuntimeInitialized() {
-                document.getElementById('status').innerHTML = 'OpenCV.js is ready.';
-                onOpenCvReady()
+                $('status').textContent = 'OpenCV.js is ready';
+                ['btnSample', 'btnCam'].forEach(id => $(id).disabled = false);
             }
         };
-        function onOpenCvReady() {
-            /* 
-            create web cam stream
-            
-            */
-            let video = document.getElementById("videoInput"); // video is the id of video tag
-            navigator.mediaDevices.getUserMedia({ video: true, audio: false })
-                .then(function (stream) {
-                    video.srcObject = stream;
-                    video.play();
-                })
-                .catch(function (err) {
-                    console.log("An error occurred! " + err);
-                });
 
-          
-
-            // Simplified version
-            let height = video.height;
-            let width = video.width;
-            // cv.CV_8UC4 - 4 pixel channels / rgba
-            // cv.CV_8UC1 - 1 pixel channel / grayscale
-            let src = new cv.Mat(height, width, cv.CV_8UC4);
-            let dst = new cv.Mat(height, width, cv.CV_8UC1);
-            // new cv.VideoCapture(videoID/video)
-            let cap = new cv.VideoCapture(video);
-            const FPS = 30;
-            function processVideo() {
-                let begin = Date.now();
-                // We use variable.read(src) to read videos in OpenCV.j
-                cap.read(src);
-                cv.cvtColor(src, dst, cv.COLOR_RGBA2GRAY);
-                cv.imshow("canvasOutput", dst);
-                // schedule next one.
-                let delay = 1000 / FPS - (Date.now() - begin);
-                setTimeout(processVideo, delay);
-            }
-            // schedule first one.
-            setTimeout(processVideo, 0);
-
-
+        // Each source button is a start / stop toggle; starting one source stops the other.
+        let kind = null;   // null | 'sample' | 'camera'
+        function stop() {
+            clearTimeout(timer); timer = null;
+            video.pause();
+            if (video.srcObject) { video.srcObject.getTracks().forEach(t => t.stop()); video.srcObject = null; }
+            kind = null;
+            $('btnSample').textContent = 'Play sample video'; $('btnCam').textContent = 'Start camera';
         }
+
+        // (Re)allocate the Mats to the video's size; VideoCapture reads video.width x video.height pixels.
+        function begin() {
+            const w = 400, h = Math.round(400 * video.videoHeight / video.videoWidth);
+            video.width = w; video.height = h;
+            $('canvasOutput').width = w; $('canvasOutput').height = h;
+            if (src) { src.delete(); dst.delete(); }
+            src = new cv.Mat(h, w, cv.CV_8UC4);     // 4 channels: RGBA
+            dst = new cv.Mat(h, w, cv.CV_8UC1);     // 1 channel: grayscale
+            cap = new cv.VideoCapture(video);
+            frames = 0;
+            processVideo();
+        }
+
+        const FPS = 30;
+        function processVideo() {
+            if (video.paused || video.ended) return;
+            const begin = Date.now();
+            cap.read(src);                               // current video frame -> src
+            cv.cvtColor(src, dst, cv.COLOR_RGBA2GRAY);
+            cv.imshow('canvasOutput', dst);
+            frames++;
+            $('info').textContent = `${src.cols}×${src.rows}, frame ${frames}`;
+            window.__debug = { frames, cols: src.cols, rows: src.rows };
+            // schedule the next frame, keeping roughly FPS frames per second
+            timer = setTimeout(processVideo, Math.max(0, 1000 / FPS - (Date.now() - begin)));
+        }
+
+        $('btnSample').onclick = async () => {
+            if (kind === 'sample') { stop(); return; }
+            stop();
+            video.src = 'goldfish_tank.mp4';                 // goldfish in an aquarium (CC BY 2.0, see credit)
+            await video.play();
+            kind = 'sample'; $('btnSample').textContent = 'Stop';
+            begin();
+        };
+        $('btnCam').onclick = async () => {
+            if (kind === 'camera') { stop(); return; }
+            stop();
+            try {
+                video.removeAttribute('src');
+                video.srcObject = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+            } catch (e) { $('info').textContent = 'Camera not available: ' + e.message; return; }
+            await video.play();
+            kind = 'camera'; $('btnCam').textContent = 'Stop camera';
+            begin();
+        };
     </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

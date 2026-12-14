@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lane Tracking · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>figure > .stage { align-self: flex-start; } #debug { width: 640px; } #figDebug figcaption { max-width: 640px; }</style>
+</head>
+<body>
+    <h1>Lane line tracking</h1>
+    <p class="lead">Classic dashcam lane finding: white and yellow colour masks are combined with Canny edges inside a
+        trapezoid region of interest, HoughLinesP finds line segments, one line per side is fitted by weighted least
+        squares, and an exponential moving average with hold-over keeps the result steady from frame to frame.</p>
+    <span id="status">Loading OpenCV.js…</span>
+    <div class="toolbar">
+        <button id="btnPlay" disabled>Play sample</button>
+        <label>Sample
+            <select id="sample">
+                <option value="solidWhiteRight.mp4">Solid white right</option>
+                <option value="solidYellowLeft.mp4">Solid yellow left</option>
+            </select>
+        </label>
+        <button id="btnPause" class="outlined" disabled>Pause</button>
+        <button id="btnCam" class="outlined" disabled>Camera</button>
+        <label>Video file <input type="file" id="file" accept="video/*"></label>
+        <label><input type="checkbox" id="chkDebug"> Debug view</label>
+        <label><input type="checkbox" id="chkBev" checked> Bird's-eye view</label>
+    </div>
+    <div class="row">
+        <figure>
+            <div class="stage"><canvas id="view" width="960" height="540"></canvas><canvas id="overlay" width="960" height="540"></canvas></div>
+            <figcaption>Video with the tracked lane (green polygon, left line red, right line blue)</figcaption>
+        </figure>
+        <figure id="figBev">
+            <canvas id="bev" width="300" height="400"></canvas>
+            <figcaption>Bird's-eye view (warpPerspective of the ROI)</figcaption>
+        </figure>
+        <figure id="figDebug" hidden>
+            <canvas id="debug" width="960" height="540"></canvas>
+            <figcaption>Debug: red = colour mask, green = Canny edges, white/cyan = edges ∩ colour ∩ ROI.
+                Hough segments: red left, blue right, yellow rejected.</figcaption>
+        </figure>
+    </div>
+    <pre id="info"></pre>
+    <video id="video" muted playsinline hidden></video>
+
+    <script>
+        /* ---------------------------------------------------------------------------------------------
+         * Lane tracking pipeline (one pass per NEW video frame)
+         *
+         *  1. Colour masks: convert to HLS. White = high lightness, yellow = hue 10..40 (OpenCV hue is
+         *     0..180) with enough saturation. Both masks are OR-ed and dilated a little.
+         *  2. Edges: grey -> Gaussian blur -> Canny. Keep only edge pixels that are also lane-coloured.
+         *  3. Region of interest: a trapezoid in front of the car (fillPoly mask), everything else is 0.
+         *  4. HoughLinesP gives line segments. Near-horizontal segments are rejected (|slope| < 0.45).
+         *     Negative slope on the left half = left lane, positive slope on the right half = right lane.
+         *  5. One line per side: x = a*y + b fitted by weighted least squares over the segment end points
+         *     (weight = segment length), then refitted once without outlier segments. Fitting x(y) instead
+         *     of y(x) is well conditioned for steep lines.
+         *  6. Temporal filter: each side is stored as its x position at the bottom and top of the ROI.
+         *     New measurements are blended in with an exponential moving average; implausible jumps are
+         *     treated as "missing"; a missing side is held for HOLD frames before it is dropped.
+         *  7. Draw: translucent lane polygon + the two lines; optional debug image and bird's-eye view.
+         * --------------------------------------------------------------------------------------------- */
+        const $ = id => document.getElementById(id);
+        const video = $('video'), view = $('view'), overlay = $('overlay');
+        const vctx = view.getContext('2d', { willReadFrequently: true }), octx = overlay.getContext('2d');
+
+        // ---- tuning (pixel values are for 960 px wide frames and get scaled) ----
+        const MIN_ABS_SLOPE = 0.45;      // reject near-horizontal segments
+        const EMA_ALPHA = 0.3;           // weight of the new measurement
+        const HOLD = 10;                 // frames a missing side is kept
+        const MAX_JUMP = 0.12;           // max bottom-x jump (fraction of width) accepted as a measurement
+        const ROI = { yTop: 0.62, yBot: 0.97, xTopL: 0.44, xTopR: 0.57, xBotL: 0.05, xBotR: 0.98 };
+
+        let W = 0, H = 0, sc = 1;
+        let m = null;                    // per-frame Mats, allocated once per frame size
+        let lanes, stats, lastTime = -1, running = false, stream = null;
+
+        window.Module = { onRuntimeInitialized() {
+            $('status').textContent = 'OpenCV.js is ready';
+            ['btnPlay', 'btnPause', 'btnCam'].forEach(id => $(id).disabled = false);
+        } };
+
+        function resetTracking() {
+            lanes = { left: null, right: null };
+            stats = { frames: 0, bothRaw: 0, bothShown: 0, jit: { left: [], right: [] }, rawJit: { left: [], right: [] }, prevRaw: {}, ms: 0 };
+            lastTime = -1;
+        }
+        resetTracking();
+
+        // ---------- allocation of the reusable Mats ----------
+        function allocate(w, h) {
+            if (m && W === w && H === h) return;
+            if (m) Object.values(m).forEach(x => x && x.delete && x.delete());
+            W = w; H = h; sc = W / 960;
+            for (const c of [view, overlay, $('debug')]) { c.width = W; c.height = H; }
+            m = {
+                src: new cv.Mat(H, W, cv.CV_8UC4), rgb: new cv.Mat(), hls: new cv.Mat(),
+                white: new cv.Mat(), yellow: new cv.Mat(), color: new cv.Mat(),
+                gray: new cv.Mat(), edges: new cv.Mat(), combined: new cv.Mat(), lines: new cv.Mat(),
+                roi: cv.Mat.zeros(H, W, cv.CV_8UC1), kernel: cv.Mat.ones(5, 5, cv.CV_8U),
+                wLo: new cv.Mat(H, W, cv.CV_8UC3, [0, 200, 0, 0]), wHi: new cv.Mat(H, W, cv.CV_8UC3, [180, 255, 255, 0]),
+                yLo: new cv.Mat(H, W, cv.CV_8UC3, [10, 60, 90, 0]), yHi: new cv.Mat(H, W, cv.CV_8UC3, [40, 230, 255, 0]),
+                bev: new cv.Mat(), dbg: new cv.Mat(), half: new cv.Mat(), alpha: new cv.Mat(H, W, cv.CV_8UC1, [255, 0, 0, 0]),
+                M: null
+            };
+            // trapezoid region of interest
+            const q = roiQuad();
+            const poly = cv.matFromArray(4, 1, cv.CV_32SC2, q.flat().map(Math.round));
+            const pv = new cv.MatVector(); pv.push_back(poly);
+            cv.fillPoly(m.roi, pv, new cv.Scalar(255));
+            pv.delete(); poly.delete();
+            // bird's-eye homography: ROI trapezoid -> rectangle
+            const bw = $('bev').width, bh = $('bev').height;
+            const s = cv.matFromArray(4, 1, cv.CV_32FC2, q.flat());
+            const d = cv.matFromArray(4, 1, cv.CV_32FC2, [0, bh, 0, 0, bw, 0, bw, bh]);
+            m.M = cv.getPerspectiveTransform(s, d); s.delete(); d.delete();
+        }
+        // corners: bottom-left, top-left, top-right, bottom-right
+        function roiQuad() {
+            return [[ROI.xBotL * W, ROI.yBot * H], [ROI.xTopL * W, ROI.yTop * H], [ROI.xTopR * W, ROI.yTop * H], [ROI.xBotR * W, ROI.yBot * H]];
+        }
+
+        // ---------- one line per side from Hough segments ----------
+        // Weighted least squares for x = a*y + b. pts: [{x, y, w}]
+        function wls(pts) {
+            let sw = 0, sy = 0, sx = 0, syy = 0, sxy = 0;
+            for (const p of pts) { sw += p.w; sy += p.w * p.y; sx += p.w * p.x; syy += p.w * p.y * p.y; sxy += p.w * p.x * p.y; }
+            const det = sw * syy - sy * sy;
+            if (sw <= 0 || Math.abs(det) < 1e-6) return null;
+            const a = (sw * sxy - sy * sx) / det, b = (sx - a * sy) / sw;
+            return { a, b };
+        }
+        function fitSide(segs) {
+            if (!segs.length) return null;
+            const toPts = ss => ss.flatMap(s => [{ x: s.x1, y: s.y1, w: s.len }, { x: s.x2, y: s.y2, w: s.len }]);
+            let f = wls(toPts(segs));
+            if (!f) return null;
+            // refit once without segments whose midpoint is far from the first fit
+            const tol = 18 * sc;
+            const keep = segs.filter(s => Math.abs(f.a * (s.y1 + s.y2) / 2 + f.b - (s.x1 + s.x2) / 2) < tol);
+            if (keep.length && keep.length < segs.length) f = wls(toPts(keep)) || f;
+            const yb = ROI.yBot * H, yt = ROI.yTop * H;
+            const line = { xb: f.a * yb + f.b, xt: f.a * yt + f.b };
+            if (!(line.xb > -0.3 * W && line.xb < 1.3 * W)) return null;   // sanity
+            return line;
+        }
+
+        // ---------- temporal filter ----------
+        function updateSide(name, meas) {
+            let st = lanes[name];
+            if (meas && st && st.age > 3 && Math.abs(meas.xb - st.xb) > MAX_JUMP * W) meas = null;  // implausible jump
+            if (meas) {
+                if (!st) st = lanes[name] = { xb: meas.xb, xt: meas.xt, missing: 0, age: 0 };
+                else {
+                    const prev = st.xb;
+                    st.xb += EMA_ALPHA * (meas.xb - st.xb);
+                    st.xt += EMA_ALPHA * (meas.xt - st.xt);
+                    stats.jit[name].push(Math.abs(st.xb - prev));
+                }
+                st.missing = 0; st.age++;
+            } else if (st) {
+                if (++st.missing > HOLD) lanes[name] = null;
+            }
+            return !!meas;
+        }
+
+        // ---------- the per-frame pipeline ----------
+        function processFrame(source, sw, sh) {
+            const t0 = performance.now();
+            const maxW = 960, k = Math.min(1, maxW / sw);
+            allocate(Math.round(sw * k), Math.round(sh * k));
+            vctx.drawImage(source, 0, 0, W, H);
+            m.src.data.set(vctx.getImageData(0, 0, W, H).data);
+
+            // 1. colour masks (HLS)
+            cv.cvtColor(m.src, m.rgb, cv.COLOR_RGBA2RGB);
+            cv.cvtColor(m.rgb, m.hls, cv.COLOR_RGB2HLS);
+            cv.inRange(m.hls, m.wLo, m.wHi, m.white);
+            cv.inRange(m.hls, m.yLo, m.yHi, m.yellow);
+            cv.bitwise_or(m.white, m.yellow, m.color);
+            cv.dilate(m.color, m.color, m.kernel);
+            // 2. edges
+            cv.cvtColor(m.rgb, m.gray, cv.COLOR_RGB2GRAY);
+            cv.GaussianBlur(m.gray, m.gray, new cv.Size(5, 5), 0);
+            cv.Canny(m.gray, m.edges, 50, 150);
+            // 3. edges that are lane-coloured and inside the ROI
+            cv.bitwise_and(m.edges, m.color, m.combined);
+            cv.bitwise_and(m.combined, m.roi, m.combined);
+            // 4. Hough segments
+            cv.HoughLinesP(m.combined, m.lines, 1, Math.PI / 180, Math.round(15 * sc), 25 * sc, 60 * sc);
+            const L = [], R = [], rejected = [];
+            const d = m.lines.data32S;
+            for (let i = 0; i < m.lines.rows; i++) {
+                const x1 = d[4 * i], y1 = d[4 * i + 1], x2 = d[4 * i + 2], y2 = d[4 * i + 3];
+                const seg = { x1, y1, x2, y2, len: Math.hypot(x2 - x1, y2 - y1) };
+                const slope = (y2 - y1) / (x2 - x1 || 1e-6);
+                const mx = (x1 + x2) / 2;
+                if (Math.abs(slope) < MIN_ABS_SLOPE) rejected.push(seg);
+                else if (slope < 0 && mx < 0.55 * W) L.push(seg);
+                else if (slope > 0 && mx > 0.45 * W) R.push(seg);
+                else rejected.push(seg);
+            }
+            // 5. one line per side
+            const ml = fitSide(L), mr = fitSide(R);
+            for (const [n, v] of [['left', ml], ['right', mr]]) {
+                if (v && stats.prevRaw[n]) stats.rawJit[n].push(Math.abs(v.xb - stats.prevRaw[n].xb));
+                stats.prevRaw[n] = v;
+            }
+            // 6. temporal filter
+            const okL = updateSide('left', ml), okR = updateSide('right', mr);
+            stats.frames++;
+            if (okL && okR) stats.bothRaw++;
+            if (lanes.left && lanes.right) stats.bothShown++;
+            stats.ms += performance.now() - t0;
+            // 7. draw
+            draw();
+            if ($('chkDebug').checked) drawDebug(L, R, rejected);
+            if ($('chkBev').checked) drawBev();
+            report();
+        }
+
+        function draw() {
+            octx.clearRect(0, 0, W, H);
+            const yb = ROI.yBot * H, yt = ROI.yTop * H, { left, right } = lanes;
+            if (left && right) {
+                octx.fillStyle = 'rgba(52,168,83,0.35)';
+                octx.beginPath();
+                octx.moveTo(left.xb, yb); octx.lineTo(left.xt, yt); octx.lineTo(right.xt, yt); octx.lineTo(right.xb, yb);
+                octx.closePath(); octx.fill();
+            }
+            octx.lineWidth = 8 * sc; octx.lineCap = 'round';
+            for (const [s, col] of [[left, '#ea4335'], [right, '#4285f4']]) {
+                if (!s) continue;
+                octx.strokeStyle = col; octx.globalAlpha = s.missing ? 0.5 : 1;   // faded while held over
+                octx.beginPath(); octx.moveTo(s.xb, yb); octx.lineTo(s.xt, yt); octx.stroke();
+            }
+            octx.globalAlpha = 1;
+        }
+
+        function drawDebug(L, R, rej) {
+            // R = colour mask (half intensity), G = Canny edges, B = final combined edges
+            m.color.convertTo(m.half, -1, 0.5, 0);
+            const ch = new cv.MatVector();
+            [m.half, m.edges, m.combined, m.alpha].forEach(x => ch.push_back(x));
+            cv.merge(ch, m.dbg); ch.delete();
+            cv.imshow('debug', m.dbg);
+            const g = $('debug').getContext('2d');
+            g.lineWidth = 3 * sc;
+            for (const [segs, col] of [[L, '#ff5252'], [R, '#448aff'], [rej, '#ffd600']]) {
+                g.strokeStyle = col;
+                for (const s of segs) { g.beginPath(); g.moveTo(s.x1, s.y1); g.lineTo(s.x2, s.y2); g.stroke(); }
+            }
+            g.strokeStyle = '#fff'; g.setLineDash([8, 6]); g.lineWidth = 2;
+            g.beginPath(); roiQuad().forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath(); g.stroke();
+            g.setLineDash([]);
+        }
+
+        function drawBev() {
+            const c = $('bev');
+            cv.warpPerspective(m.src, m.bev, m.M, new cv.Size(c.width, c.height));
+            cv.imshow(c, m.bev);
+            const g = c.getContext('2d'), M = m.M.data64F;
+            const P = (x, y) => { const w = M[6] * x + M[7] * y + M[8]; return [(M[0] * x + M[1] * y + M[2]) / w, (M[3] * x + M[4] * y + M[5]) / w]; };
+            const yb = ROI.yBot * H, yt = ROI.yTop * H;
+            g.lineWidth = 5;
+            for (const [s, col] of [[lanes.left, '#ea4335'], [lanes.right, '#4285f4']]) {
+                if (!s) continue;
+                const a = P(s.xb, yb), b = P(s.xt, yt);
+                g.strokeStyle = col; g.beginPath(); g.moveTo(...a); g.lineTo(...b); g.stroke();
+            }
+        }
+
+        const mean = a => a.length ? a.reduce((s, v) => s + v, 0) / a.length : NaN;
+        function summary() {
+            const f = stats.frames || 1;
+            return {
+                frames: stats.frames,
+                bothFoundRaw: +(stats.bothRaw / f).toFixed(3),        // both sides measured in this frame
+                bothShown: +(stats.bothShown / f).toFixed(3),         // both sides displayed (incl. hold-over)
+                jitterLeftPx: +mean(stats.jit.left).toFixed(2),       // mean |dx| at ROI bottom, smoothed output
+                jitterRightPx: +mean(stats.jit.right).toFixed(2),
+                rawJitterLeftPx: +mean(stats.rawJit.left).toFixed(2), // same for the unsmoothed per-frame fit
+                rawJitterRightPx: +mean(stats.rawJit.right).toFixed(2),
+                msPerFrame: +(stats.ms / f).toFixed(1),
+                frameSize: [W, H]
+            };
+        }
+        function report() {
+            const s = summary();
+            window.__debug = { ...s, left: lanes.left, right: lanes.right };
+            $('info').textContent =
+                `frames processed ${s.frames}   ${s.msPerFrame} ms/frame   (${W}x${H})\n` +
+                `both lanes measured ${(100 * s.bothFoundRaw).toFixed(1)} %   shown (with hold-over) ${(100 * s.bothShown).toFixed(1)} %\n` +
+                `jitter of x at ROI bottom (mean |Δx| per frame): left ${s.jitterLeftPx} px, right ${s.jitterRightPx} px` +
+                `   (unsmoothed fit: ${s.rawJitterLeftPx} / ${s.rawJitterRightPx} px)`;
+        }
+
+        // ---------- video loop: only process frames whose time stamp changed ----------
+        function loop() {
+            if (!running) return;
+            if (video.readyState >= 2 && video.currentTime !== lastTime) {
+                lastTime = video.currentTime;
+                processFrame(video, video.videoWidth, video.videoHeight);
+            }
+            if (video.ended) { stopAll(); $('status').textContent = 'Done: end of video'; return; }
+            kick();
+        }
+        // at most one pending animation frame, so stop + start quickly never runs two loops at once
+        let pending = false;
+        function kick() { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; loop(); }); } }
+        // Each source button is a start / stop toggle; starting one source stops the other.
+        let kind = null;   // null | 'sample' | 'file' | 'camera'
+        function stopAll() {
+            running = false; kind = null; video.pause(); stopStream();
+            $('btnPlay').textContent = 'Play sample'; $('btnCam').textContent = 'Camera'; $('btnPause').textContent = 'Pause';
+        }
+        function stopStream() { if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; video.srcObject = null; } }
+        // Samples are fetched into a Blob first: blob: URLs are always seekable, even when the static
+        // server does not support HTTP range requests (needed for the frame-by-frame evaluation below).
+        const blobCache = {};
+        async function sampleUrl(url) {
+            if (url.startsWith('blob:')) return url;
+            if (!blobCache[url]) blobCache[url] = URL.createObjectURL(await (await fetch(url)).blob());
+            return blobCache[url];
+        }
+        async function playUrl(url, label, k) {
+            stopAll(); resetTracking();
+            video.srcObject = null; video.src = await sampleUrl(url); video.loop = false;
+            await video.play();
+            kind = k; if (k === 'sample') $('btnPlay').textContent = 'Stop';
+            $('status').textContent = 'Playing ' + label; running = true; kick();
+        }
+        $('btnPlay').onclick = () => {
+            if (kind === 'sample') { stopAll(); $('status').textContent = 'Stopped'; return; }
+            return playUrl($('sample').value, $('sample').selectedOptions[0].text, 'sample');
+        };
+        $('sample').onchange = () => { if (kind === 'sample') playUrl($('sample').value, $('sample').selectedOptions[0].text, 'sample'); };
+        // Pause keeps the current frame for inspection; the source buttons stop completely
+        $('btnPause').onclick = () => {
+            if (!kind) return;
+            if (video.paused) { video.play(); running = true; kick(); $('btnPause').textContent = 'Pause'; }
+            else { video.pause(); running = false; $('btnPause').textContent = 'Resume'; }
+        };
+        $('file').onchange = e => { const f = e.target.files[0]; if (f) playUrl(URL.createObjectURL(f), f.name, 'file'); };
+        $('btnCam').onclick = async () => {
+            if (kind === 'camera') { stopAll(); $('status').textContent = 'Camera stopped'; return; }
+            try {
+                stopAll(); resetTracking();
+                stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: 960, height: 540 }, audio: false });
+                video.src = ''; video.srcObject = stream; await video.play();
+                $('status').textContent = 'Camera running (mount the phone so the road fills the lower half)';
+                kind = 'camera'; $('btnCam').textContent = 'Stop camera';
+                running = true; kick();
+            } catch (err) { $('status').textContent = 'Camera error: ' + err.message; }
+        };
+        $('chkDebug').onchange = () => $('figDebug').hidden = !$('chkDebug').checked;
+        $('chkBev').onchange = () => $('figBev').hidden = !$('chkBev').checked;
+
+        // ---------- deterministic evaluation: seek through every frame of a sample ----------
+        // usage from the console: await __evalLane('solidYellowLeft.mp4')
+        window.__evalLane = async (url, fps = 25) => {
+            stopAll(); resetTracking();
+            video.srcObject = null; video.src = await sampleUrl(url);
+            await new Promise(r => video.readyState >= 1 ? r() : video.onloadedmetadata = r);
+            const n = Math.floor(video.duration * fps);
+            for (let i = 0; i < n; i++) {
+                await new Promise(r => { video.onseeked = r; video.currentTime = (i + 0.5) / fps; });
+                processFrame(video, video.videoWidth, video.videoHeight);
+                if (i % 10 === 0) await new Promise(r => setTimeout(r, 0));
+            }
+            return summary();
+        };
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

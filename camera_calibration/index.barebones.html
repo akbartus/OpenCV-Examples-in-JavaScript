@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html>
+<!-- Camera calibration from chessboard photos, minimal version. Needs samples/left01.jpg ... left14.jpg next to this file
+     (OpenCV sample photos, 9x6 inner corners) and the custom build ../rapid_3d_tracking/opencv_rapid.js
+     (the official opencv.js has no calibrateCamera / findChessboardCorners). -->
+<head>
+<meta charset="utf-8">
+<title>Camera calibration (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 24px; color: #202124; }
+    button { padding: 8px 20px; border: 0; border-radius: 18px; background: #1a73e8; color: #fff; cursor: pointer; }
+    button:disabled { background: #dadce0; cursor: default; }
+    .row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
+    canvas { max-width: 100%; width: 480px; border-radius: 8px; }
+    pre { background: #f1f3f4; padding: 12px; border-radius: 8px; }
+</style>
+</head>
+<body>
+<button id="run" disabled>Calibrate the 13 sample photos</button>
+<div class="row"><canvas id="corners"></canvas><canvas id="undistorted"></canvas></div>
+<pre id="out">Loading OpenCV.js…</pre>
+
+<script src="../rapid_3d_tracking/opencv_rapid.js"></script>
+<script>
+const NAMES = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '11', '12', '13', '14'].map(n => `samples/left${n}.jpg`);
+const COLS = 9, ROWS = 6, SQUARE = 25;   // inner corners of the board, square size in mm
+
+const loadImage = src => new Promise(ok => { const im = new Image(); im.onload = () => ok(im); im.src = src; });
+
+async function calibrate() {
+    const objectPoints = new cv.MatVector(), imagePoints = new cv.MatVector();
+    // 3D corner positions on the flat board (z = 0), the same for every photo
+    const board = [];
+    for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) board.push(x * SQUARE, y * SQUARE, 0);
+    const gray = new cv.Mat(), corners = new cv.Mat();
+    let first = null, size;
+
+    for (const name of NAMES) {
+        const img = cv.imread(await loadImage(name));          // RGBA, natural size (640x480)
+        size = new cv.Size(img.cols, img.rows);
+        cv.cvtColor(img, gray, cv.COLOR_RGBA2GRAY);
+        // 1. find the 9x6 inner corners of the chessboard
+        const found = cv.findChessboardCorners(gray, new cv.Size(COLS, ROWS), corners,
+            cv.CALIB_CB_ADAPTIVE_THRESH + cv.CALIB_CB_NORMALIZE_IMAGE);
+        if (found) {
+            // 2. refine every corner to sub-pixel accuracy (search window 11x11)
+            cv.cornerSubPix(gray, corners, new cv.Size(11, 11), new cv.Size(-1, -1),
+                new cv.TermCriteria(cv.TermCriteria_EPS + cv.TermCriteria_COUNT, 30, 0.001));
+            // 3. pair the image corners with the board corners. push_back shares the pixel buffer, so store a
+            //    clone (the next findChessboardCorners call overwrites `corners`); deleting our handles is fine.
+            const obj = cv.matFromArray(COLS * ROWS, 1, cv.CV_32FC3, board), pts = corners.clone();
+            objectPoints.push_back(obj); imagePoints.push_back(pts); obj.delete(); pts.delete();
+            if (!first) {   // show the corners of the first photo (drawn on RGB: on RGBA the lines would get alpha 0)
+                cv.cvtColor(img, img, cv.COLOR_RGBA2RGB);
+                cv.drawChessboardCorners(img, new cv.Size(COLS, ROWS), corners, true); cv.imshow('corners', img); first = name;
+            }
+        }
+        img.delete();
+    }
+
+    // 4. solve for the camera: K (fx, fy, cx, cy), distortion (k1, k2, p1, p2, k3) and one pose per photo
+    const K = new cv.Mat(), dist = new cv.Mat(), rvecs = new cv.MatVector(), tvecs = new cv.MatVector();
+    const rms = cv.calibrateCamera(objectPoints, imagePoints, size, K, dist, rvecs, tvecs, 0,
+        new cv.TermCriteria(cv.TermCriteria_COUNT + cv.TermCriteria_EPS, 30, Number.EPSILON));
+
+    // 5. undistort the first photo with the result (alpha 0 = crop to valid pixels)
+    const src = cv.imread(await loadImage(first)), dst = new cv.Mat();
+    const newK = cv.getOptimalNewCameraMatrix(K, dist, size, 0, size);
+    cv.undistort(src, dst, K, dist, newK);
+    cv.imshow('undistorted', dst);
+
+    const k = K.data64F;
+    document.getElementById('out').textContent =
+        `${objectPoints.size()} photos, RMS reprojection error ${rms.toFixed(4)} px\n` +
+        `fx ${k[0].toFixed(2)}  fy ${k[4].toFixed(2)}  cx ${k[2].toFixed(2)}  cy ${k[5].toFixed(2)}\n` +
+        `distortion [k1 k2 p1 p2 k3] = ${Array.from(dist.data64F).map(v => v.toFixed(4)).join(', ')}`;
+    [objectPoints, imagePoints, gray, corners, K, dist, rvecs, tvecs, src, dst, newK].forEach(m => m.delete());
+}
+
+(async () => {
+    cv = await cv;   // the custom build exports a Promise: wait for the WASM runtime
+    document.getElementById('out').textContent = 'Ready.';
+    document.getElementById('run').disabled = false;
+    document.getElementById('run').onclick = calibrate;
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Camera Calibration · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        [hidden] { display: none !important; }
+        #views { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+        #views figure { gap: 2px; cursor: pointer; }
+        #views canvas { width: 120px; height: auto; border-radius: 6px; outline: 2px solid transparent; }
+        #views figure.sel canvas { outline-color: var(--primary); }
+        #views figcaption { font-size: 12px; padding: 0; }
+        .bar { display: inline-block; height: 8px; border-radius: 4px; background: var(--primary); vertical-align: middle; }
+        .bar.bad { background: var(--error); }
+        table.res { border-collapse: collapse; font-size: 14px; margin: 8px 0; }
+        table.res td, table.res th { padding: 3px 12px 3px 0; text-align: left; font-weight: 400; }
+        table.res th { color: var(--on-surface-variant); }
+    </style>
+</head>
+<body>
+    <h1>Camera Calibration (chessboard and ChArUco)</h1>
+    <p class="lead">
+        Calibration measures a camera's intrinsics: the focal lengths <i>fx, fy</i> and principal point <i>cx, cy</i>
+        (the matrix <i>K</i>) and the lens distortion. Show a flat board with a known pattern from many angles; OpenCV finds
+        the pattern's corners in each view and <code>calibrateCamera</code> solves for the camera (and each view's pose)
+        that best explains all corners at once. Save the result and the AR pages here use it instead of a guessed field of view.
+    </p>
+    <span id="status">Loading OpenCV.js (11 MB)…</span>
+
+    <div class="toolbar">
+        <button id="btnSample">Calibrate sample: chessboard photos</button>
+        <button id="btnCharucoSample" class="outlined">Rendered ChArUco sample (ground truth)</button>
+        <button id="btnCam" class="outlined">Start camera</button>
+        <button id="btnCapture" class="outlined" disabled>Capture view</button>
+        <label title="Capture automatically when the board is found and covers new parts of the image"><input type="checkbox" id="auto" checked> Auto capture</label>
+        <label>Your photos <input type="file" id="files" accept="image/*" multiple></label>
+    </div>
+    <div class="toolbar">
+        <label>Board
+            <select id="boardType">
+                <option value="charuco" selected>ChArUco</option>
+                <option value="chess">Chessboard</option>
+            </select>
+        </label>
+        <label><span id="colsLabel">Squares X</span> <input type="number" id="cols" min="3" max="20" value="7"></label>
+        <label><span id="rowsLabel">Squares Y</span> <input type="number" id="rows" min="3" max="20" value="5"></label>
+        <label>Square (mm) <input type="number" id="square" min="1" step="0.1" value="40"></label>
+        <label class="charucoOnly">Marker (mm) <input type="number" id="marker" min="1" step="0.1" value="30"></label>
+        <label class="charucoOnly">Dictionary
+            <select id="dict">
+                <option value="DICT_4X4_50">4x4 (50)</option>
+                <option value="DICT_5X5_100" selected>5x5 (100)</option>
+                <option value="DICT_6X6_250">6x6 (250)</option>
+            </select>
+        </label>
+        <button id="btnDownload" class="outlined">Download board (PNG)</button>
+    </div>
+
+    <div class="row">
+        <figure>
+            <div class="stage"><canvas id="view" width="640" height="480"></canvas><canvas id="overlay" width="640" height="480"></canvas></div>
+            <figcaption id="viewCaption">Detected corners. Green cells: parts of the image covered by the captured views (aim for all of them, near the edges too, and tilt the board).</figcaption>
+        </figure>
+        <figure>
+            <canvas id="undist" width="640" height="480"></canvas>
+            <figcaption>Undistorted view (<code>getOptimalNewCameraMatrix</code> + <code>undistort</code>).
+                <label>Keep all pixels (alpha) <input type="range" id="alpha" min="0" max="1" step="0.05" value="0"></label></figcaption>
+        </figure>
+    </div>
+    <div class="toolbar">
+        <button id="btnCalib" disabled>Calibrate</button>
+        <label title="Fix the 3rd radial coefficient at 0: more stable with few views or a mild lens"><input type="checkbox" id="fixK3"> k3 = 0</label>
+        <button id="btnSave" class="outlined" disabled>Save calibration</button>
+        <button id="btnClear" class="outlined">Clear views</button>
+        <button id="btnForget" class="outlined">Delete saved calibration</button>
+    </div>
+    <div id="views"></div>
+    <div id="results"></div>
+    <pre id="info"></pre>
+
+    <div class="card">
+        <h3>How it works</h3>
+        <ul>
+            <li><b>Chessboard:</b> <code>findChessboardCorners</code> finds the inner corners (all of them must be visible), then
+                <code>cornerSubPix</code> moves each corner to the exact saddle point (about 0.1 px).</li>
+            <li><b>ChArUco:</b> a chessboard with ArUco markers in the white squares. <code>CharucoDetector.detectBoard</code> finds the
+                markers, which identify the squares, so a partly hidden or cropped board still gives labelled corners. Each corner id <i>i</i>
+                sits at ((<i>i</i> mod (X−1)) + 1, ⌊<i>i</i> / (X−1)⌋ + 1) squares on the board. (The page computes the 3D points
+                itself: in OpenCV.js 4.10 <code>CharucoBoard.matchImagePoints</code> is bound with a <code>MatVector</code> argument, which
+                selects the marker-corner path, and <code>getChessboardCorners</code> returns an unbound vector type.)</li>
+            <li><b>Calibration:</b> <code>calibrateCameraExtended</code> minimises the reprojection error of all corners over
+                <i>fx, fy, cx, cy</i>, the distortion (k1, k2, p1, p2, k3) and one pose per view (Zhang's method + Levenberg-Marquardt).
+                The RMS error should be well below 1 px; a view with a much larger error is probably a bad detection: remove it (×).</li>
+            <li><b>Good views:</b> 10-25 views, the board tilted up to ~45° in different directions, filling the image corners too
+                (distortion is largest there). Keep focus and zoom fixed: the result is only valid for these settings and this resolution;
+                other resolutions with the same aspect ratio are scaled.</li>
+            <li><b>Saved:</b> <code>localStorage['opencvjs-examples-calibration']</code> = <code>{width, height, fx, fy, cx, cy, dist, rms, date}</code>,
+                read by <code>../assets/calibration.js</code> (planar image tracking, ArUco pose, RAPID camera modes).</li>
+        </ul>
+        <p>Sample photos <code>left01…left14.jpg</code> (9×6 inner corners): OpenCV <code>samples/data</code>, Apache-2.0.
+            The ChArUco sample is rendered on this page with a known camera, so the true values are known.</p>
+    </div>
+
+    <script src="../rapid_3d_tracking/opencv_rapid.js"></script>
+    <script>
+    /* ------------------------------------------------------------------------------------------------
+     * Pipeline
+     *   1. views: the 13 OpenCV sample photos (9x6 chessboard), a rendered ChArUco set with a known camera,
+     *      the live camera (capture views by hand or automatically) or your own photos
+     *   2. per view: find the board corners (findChessboardCorners + cornerSubPix, or CharucoDetector.detectBoard)
+     *      and pair each image corner with its 3D position on the flat board (z = 0, in mm)
+     *   3. calibrateCameraExtended(objectPoints, imagePoints, imageSize, K, dist, rvecs, tvecs, ...) -> RMS error,
+     *      K, distortion and the reprojection error of every view
+     *   4. show an undistorted view (getOptimalNewCameraMatrix + undistort) and save {fx, fy, cx, cy, dist} to localStorage
+     * Custom OpenCV.js build (../rapid_3d_tracking/opencv_rapid.js): there `cv` is a Promise (cv = await cv).
+     * ------------------------------------------------------------------------------------------------ */
+    const $ = id => document.getElementById(id);
+    const STORAGE_KEY = 'opencvjs-examples-calibration';
+    // Python cv2 4.10 (C++) on the same 13 photos: findChessboardCorners + cornerSubPix(11x11) + calibrateCameraExtended, default flags
+    const CPP_REFERENCE = { rms: 0.40869, fx: 536.073, fy: 536.016, cx: 342.370, cy: 235.537, dist: [-0.26509, -0.04674, 0.00183, -0.00031, 0.25231] };
+    // the camera used to render the ChArUco sample
+    const SYN = { w: 640, h: 480, fx: 620, fy: 620, cx: 322, cy: 236, k1: -0.22, k2: 0.06 };
+
+    let cv;
+    const S = { views: [], sel: -1, source: null, result: null, size: null, stream: null, video: null, running: false, lastAuto: 0 };
+    let detector = null, board = null, dict = null; // ChArUco objects, rebuilt when the board settings change
+
+    const boardCfg = () => ({ type: $('boardType').value, cols: +$('cols').value, rows: +$('rows').value,
+        square: +$('square').value, marker: +$('marker').value, dict: $('dict').value });
+
+    function updateBoardUi() {
+        const ch = $('boardType').value === 'charuco';
+        $('colsLabel').textContent = ch ? 'Squares X' : 'Inner corners X';
+        $('rowsLabel').textContent = ch ? 'Squares Y' : 'Inner corners Y';
+        document.querySelectorAll('.charucoOnly').forEach(e => e.hidden = !ch);
+    }
+    function buildCharuco() {
+        if (detector) { detector.delete(); board.delete(); }
+        const c = boardCfg();
+        dict = cv.getPredefinedDictionary(cv[c.dict]);
+        board = new cv.aruco_CharucoBoard(new cv.Size(c.cols, c.rows), c.square, Math.min(c.marker, c.square * 0.75), dict, new cv.Mat());
+        detector = new cv.aruco_CharucoDetector(board, new cv.aruco_CharucoParameters(), new cv.aruco_DetectorParameters(), new cv.aruco_RefineParameters(10, 3, true));
+    }
+
+    // ---------- 2. corner detection: returns { obj: [x,y,z,...] (mm), img: [u,v,...] (px) } or null ----------
+    const gray = () => S._gray || (S._gray = new cv.Mat());
+    function detectBoard(rgba, fast = false) {
+        const c = boardCfg(), g = gray();
+        cv.cvtColor(rgba, g, cv.COLOR_RGBA2GRAY);
+        if (c.type === 'chess') {
+            const corners = new cv.Mat();
+            const flags = cv.CALIB_CB_ADAPTIVE_THRESH + cv.CALIB_CB_NORMALIZE_IMAGE + (fast ? cv.CALIB_CB_FAST_CHECK : 0);
+            const ok = cv.findChessboardCorners(g, new cv.Size(c.cols, c.rows), corners, flags);
+            let res = null;
+            if (ok) {
+                // sub-pixel refinement in an 11x11 window (as in OpenCV's calibration sample)
+                cv.cornerSubPix(g, corners, new cv.Size(11, 11), new cv.Size(-1, -1),
+                    new cv.TermCriteria(cv.TermCriteria_EPS + cv.TermCriteria_COUNT, 30, 0.001));
+                const obj = [];
+                for (let y = 0; y < c.rows; y++) for (let x = 0; x < c.cols; x++) obj.push(x * c.square, y * c.square, 0);
+                res = { obj, img: Array.from(corners.data32F) };
+            }
+            corners.delete();
+            return res;
+        }
+        const cc = new cv.Mat(), ci = new cv.Mat(), mc = new cv.MatVector(), mi = new cv.Mat();
+        detector.detectBoard(g, cc, ci, mc, mi);
+        let res = null;
+        if (cc.rows >= 6) { // need a few corners; calibrateCamera also needs them not all on one line
+            const obj = [], n = c.cols - 1;
+            for (let k = 0; k < ci.rows; k++) { const id = ci.data32S[k]; obj.push((id % n + 1) * c.square, (Math.floor(id / n) + 1) * c.square, 0); }
+            res = { obj, img: Array.from(cc.data32F) };
+            if (collinear(res.img)) res = null;
+        }
+        cc.delete(); ci.delete(); mc.delete(); mi.delete();
+        return res;
+    }
+    function collinear(img) { // smallest eigenvalue of the point spread ~ 0 -> all on a line
+        const n = img.length / 2; let mx = 0, my = 0; for (let i = 0; i < n; i++) { mx += img[2 * i] / n; my += img[2 * i + 1] / n; }
+        let a = 0, b = 0, d = 0; for (let i = 0; i < n; i++) { const x = img[2 * i] - mx, y = img[2 * i + 1] - my; a += x * x; b += x * y; d += y * y; }
+        const l2 = (a + d) / 2 - Math.sqrt(((a - d) / 2) ** 2 + b * b);
+        return l2 / n < 4;
+    }
+
+    // ---------- views ----------
+    const GRID = [8, 6]; // coverage grid
+    function addView(canvas, det, name) {
+        const v = { canvas, det, name, w: canvas.width, h: canvas.height, err: null };
+        if (S.size && (S.size.w !== v.w || S.size.h !== v.h)) { $('info').textContent = `Skipped ${name}: ${v.w}x${v.h}, the other views are ${S.size.w}x${S.size.h}.`; return false; }
+        S.size = { w: v.w, h: v.h };
+        S.views.push(v);
+        renderViewList();
+        $('btnCalib').disabled = S.views.length < 3;
+        return true;
+    }
+    function coverage(views = S.views) {
+        const [gx, gy] = GRID, cells = new Set();
+        for (const v of views) for (let i = 0; i < v.det.img.length; i += 2)
+            cells.add(Math.min(gx - 1, Math.floor(v.det.img[i] / v.w * gx)) + gx * Math.min(gy - 1, Math.floor(v.det.img[i + 1] / v.h * gy)));
+        return cells;
+    }
+    function renderViewList() {
+        const box = $('views'); box.innerHTML = '';
+        S.views.forEach((v, i) => {
+            const f = document.createElement('figure'); if (i === S.sel) f.className = 'sel';
+            const t = document.createElement('canvas'); t.width = 160; t.height = Math.round(160 * v.h / v.w);
+            t.getContext('2d').drawImage(v.canvas, 0, 0, t.width, t.height);
+            const cap = document.createElement('figcaption');
+            cap.innerHTML = `${v.name} · ${v.det.img.length / 2} pts` + (v.err !== null ? ` · <b>${v.err.toFixed(2)} px</b>` : '') + ' <a href="#" title="remove this view">×</a>';
+            cap.querySelector('a').onclick = e => { e.preventDefault(); e.stopPropagation(); S.views.splice(i, 1); if (!S.views.length) S.size = null; S.sel = -1; renderViewList(); };
+            f.append(t, cap); f.onclick = () => { S.sel = i; renderViewList(); showView(i); };
+            box.appendChild(f);
+        });
+        const cov = coverage();
+        $('viewCaption').textContent = `${S.views.length} views · coverage ${cov.size} / ${GRID[0] * GRID[1]} cells. Green cells: parts of the image covered by the captured views (aim for all of them, near the edges too, and tilt the board).`;
+    }
+
+    // ---------- drawing ----------
+    function fitCanvas(c, w, h) { if (c.width !== w || c.height !== h) { c.width = w; c.height = h; } }
+    function drawOverlay(det, w, h, color = '#00e676') {
+        const o = $('overlay'); fitCanvas(o, w, h); const g = o.getContext('2d');
+        g.clearRect(0, 0, w, h);
+        const [gx, gy] = GRID;
+        g.fillStyle = 'rgba(0, 200, 83, 0.18)';
+        for (const c of coverage()) g.fillRect((c % gx) * w / gx, Math.floor(c / gx) * h / gy, w / gx, h / gy);
+        g.strokeStyle = 'rgba(255,255,255,0.25)'; g.lineWidth = 1;
+        for (let i = 1; i < gx; i++) { g.beginPath(); g.moveTo(i * w / gx, 0); g.lineTo(i * w / gx, h); g.stroke(); }
+        for (let j = 1; j < gy; j++) { g.beginPath(); g.moveTo(0, j * h / gy); g.lineTo(w, j * h / gy); g.stroke(); }
+        if (!det) return;
+        const r = Math.max(3, w / 160);
+        g.strokeStyle = color; g.lineWidth = Math.max(1.5, w / 400);
+        g.beginPath(); for (let i = 0; i < det.img.length; i += 2) (i ? g.lineTo : g.moveTo).call(g, det.img[i], det.img[i + 1]); g.globalAlpha = 0.5; g.stroke(); g.globalAlpha = 1;
+        for (let i = 0; i < det.img.length; i += 2) { g.beginPath(); g.arc(det.img[i], det.img[i + 1], r, 0, 7); g.stroke(); }
+    }
+    function showView(i) {
+        const v = S.views[i]; if (!v) return;
+        const c = $('view'); fitCanvas(c, v.w, v.h); c.getContext('2d').drawImage(v.canvas, 0, 0);
+        drawOverlay(v.det, v.w, v.h, '#00e676');
+        drawReprojection(i);
+        showUndistorted(v.canvas);
+    }
+
+    // ---------- 3. calibration ----------
+    function calibrate() {
+        if (S.views.length < 3) return null;
+        const objV = new cv.MatVector(), imgV = new cv.MatVector();
+        for (const v of S.views) {
+            const o = cv.matFromArray(v.det.obj.length / 3, 1, cv.CV_32FC3, v.det.obj), p = cv.matFromArray(v.det.img.length / 2, 1, cv.CV_32FC2, v.det.img);
+            objV.push_back(o); imgV.push_back(p); o.delete(); p.delete(); // push_back copies the header: our handles can go
+        }
+        const K = new cv.Mat(), dist = new cv.Mat(), rvecs = new cv.MatVector(), tvecs = new cv.MatVector();
+        const sdI = new cv.Mat(), sdE = new cv.Mat(), perView = new cv.Mat();
+        // CALIB_FIX_K3 = 128. (Do not use cv.CALIB_FIX_K3 in OpenCV.js 4.10: the generator flattens cv::fisheye's enum
+        // into the same names, so it holds fisheye::CALIB_FIX_K3 = 64, which is CALIB_FIX_K2 for calibrateCamera.)
+        const flags = $('fixK3').checked ? 128 : 0;
+        const t0 = performance.now();
+        const rms = cv.calibrateCameraExtended(objV, imgV, new cv.Size(S.size.w, S.size.h), K, dist, rvecs, tvecs, sdI, sdE, perView, flags,
+            new cv.TermCriteria(cv.TermCriteria_COUNT + cv.TermCriteria_EPS, 30, Number.EPSILON));
+        const ms = performance.now() - t0;
+        const k = K.data64F, d = Array.from(dist.data64F), sd = sdI.data64F;
+        S.views.forEach((v, i) => { v.err = perView.data64F[i]; v.rvec = rvecs.get(i); v.tvec = tvecs.get(i); }); // (MatVector.get returns new handles: kept for drawing)
+        const res = { width: S.size.w, height: S.size.h, fx: k[0], fy: k[4], cx: k[2], cy: k[5], dist: d, rms,
+            sd: { fx: sd[0], fy: sd[1], cx: sd[2], cy: sd[3] }, ms };
+        [objV, imgV, K, dist, rvecs, tvecs, sdI, sdE, perView].forEach(m => m.delete());
+        return res;
+    }
+    const Kmat = r => cv.matFromArray(3, 3, cv.CV_64F, [r.fx, 0, r.cx, 0, r.fy, r.cy, 0, 0, 1]);
+    function drawReprojection(i) { // reprojected board corners (magenta) on top of the detected ones (green)
+        const v = S.views[i], r = S.result; if (!r || !v.rvec) return;
+        const o = cv.matFromArray(v.det.obj.length / 3, 1, cv.CV_32FC3, v.det.obj), p = new cv.Mat(), K = Kmat(r), d = cv.matFromArray(r.dist.length, 1, cv.CV_64F, r.dist);
+        cv.projectPoints(o, v.rvec, v.tvec, K, d, p);
+        const g = $('overlay').getContext('2d'); g.strokeStyle = '#ff4081'; g.lineWidth = 1.5;
+        for (let k = 0; k < p.rows; k++) { const x = p.data32F[2 * k], y = p.data32F[2 * k + 1]; g.beginPath(); g.moveTo(x - 5, y - 5); g.lineTo(x + 5, y + 5); g.moveTo(x + 5, y - 5); g.lineTo(x - 5, y + 5); g.stroke(); }
+        [o, p, K, d].forEach(m => m.delete());
+    }
+    // ---------- 4. undistorted preview ----------
+    function showUndistorted(srcCanvas) {
+        const r = S.result, out = $('undist');
+        fitCanvas(out, srcCanvas.width, srcCanvas.height);
+        if (!r) { out.getContext('2d').drawImage(srcCanvas, 0, 0); return; }
+        const src = cv.imread(srcCanvas), dst = new cv.Mat(), K = Kmat(r), d = cv.matFromArray(r.dist.length, 1, cv.CV_64F, r.dist);
+        const size = new cv.Size(src.cols, src.rows);
+        // alpha 0: crop to valid pixels only, 1: keep every source pixel (black borders). (The 5-argument overload:
+        // the one with the validPixROI output takes a Rect* that the JS bindings cannot pass.)
+        const newK = cv.getOptimalNewCameraMatrix(K, d, size, +$('alpha').value, size);
+        cv.undistort(src, dst, K, d, newK);
+        cv.imshow(out, dst);
+        [src, dst, K, d, newK].forEach(m => m.delete());
+    }
+
+    function showResults() {
+        const r = S.result; if (!r) { $('results').innerHTML = ''; return; }
+        const f = (x, n = 2) => x.toFixed(n);
+        let cmp = '';
+        if (S.source === 'sample') {
+            const c = CPP_REFERENCE;
+            cmp = `<tr><th>OpenCV C++ (Python cv2 4.10), same photos</th><td>${f(c.rms, 4)}</td><td>${f(c.fx)}</td><td>${f(c.fy)}</td><td>${f(c.cx)}</td><td>${f(c.cy)}</td><td>${c.dist.map(x => f(x, 4)).join(', ')}</td></tr>`;
+        } else if (S.source === 'charuco-sample') {
+            cmp = `<tr><th>True camera (used to render)</th><td>–</td><td>${f(SYN.fx)}</td><td>${f(SYN.fy)}</td><td>${f(SYN.cx)}</td><td>${f(SYN.cy)}</td><td>${f(SYN.k1, 4)}, ${f(SYN.k2, 4)}, 0, 0, 0</td></tr>`;
+        }
+        const worst = Math.max(...S.views.map(v => v.err));
+        $('results').innerHTML = `<table class="res"><tr><th></th><th>RMS (px)</th><th>fx</th><th>fy</th><th>cx</th><th>cy</th><th>k1, k2, p1, p2, k3</th></tr>
+            <tr><th>This page (OpenCV.js)</th><td><b>${f(r.rms, 4)}</b></td><td>${f(r.fx)} ±${f(r.sd.fx)}</td><td>${f(r.fy)} ±${f(r.sd.fy)}</td><td>${f(r.cx)} ±${f(r.sd.cx)}</td><td>${f(r.cy)} ±${f(r.sd.cy)}</td><td>${r.dist.map(x => f(x, 4)).join(', ')}</td></tr>${cmp}</table>
+            <table class="res"><tr><th>view</th><th>reprojection error</th></tr>${S.views.map(v =>
+                `<tr><td>${v.name}</td><td><span class="bar${v.err > 2 * r.rms && v.err > 0.5 ? ' bad' : ''}" style="width:${Math.round(150 * v.err / worst)}px"></span> ${f(v.err, 3)} px</td></tr>`).join('')}</table>`;
+        const hfov = 2 * Math.atan(r.width / 2 / r.fx) * 180 / Math.PI;
+        $('info').textContent = `${S.views.length} views, ${S.views.reduce((s, v) => s + v.det.img.length / 2, 0)} corners, ${r.width}x${r.height}, calibrateCameraExtended ${r.ms.toFixed(0)} ms\n` +
+            `K = [${f(r.fx)} 0 ${f(r.cx)}; 0 ${f(r.fy)} ${f(r.cy)}; 0 0 1]   horizontal field of view ${f(hfov, 1)}°\n` +
+            `± values: standard deviations of the estimates. Green circles: detected corners; magenta crosses: corners reprojected with the calibration.` +
+            (S.source === 'sample' || S.source === 'charuco-sample' ? '\n(Sample camera: "Save calibration" is only offered for your own camera or photos.)' : '');
+        window.__debug = { source: S.source, views: S.views.length, rms: +r.rms.toFixed(4), fx: +r.fx.toFixed(2), fy: +r.fy.toFixed(2), cx: +r.cx.toFixed(2), cy: +r.cy.toFixed(2),
+            dist: r.dist.map(x => +x.toFixed(4)), perView: S.views.map(v => +v.err.toFixed(3)), coverage: coverage().size, ms: +r.ms.toFixed(0), runSample, runCharucoSample, calibrate: runCalibration };
+    }
+    function runCalibration() {
+        S.views.forEach(v => { if (v.rvec) { v.rvec.delete(); v.tvec.delete(); v.rvec = v.tvec = null; } });
+        S.result = calibrate();
+        if (!S.result) return null;
+        renderViewList(); showResults();
+        if (S.sel < 0) S.sel = 0;
+        if (!S.running) showView(S.sel);
+        $('btnSave').disabled = S.source === 'sample' || S.source === 'charuco-sample';
+        return window.__debug;
+    }
+
+    // ---------- 1a. the OpenCV sample photos ----------
+    const loadImage = src => new Promise((ok, fail) => { const im = new Image(); im.onload = () => ok(im); im.onerror = () => fail(new Error('cannot load ' + src)); im.src = src; });
+    function toCanvas(img, w = img.naturalWidth || img.width, h = img.naturalHeight || img.height) {
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        c.getContext('2d', { willReadFrequently: true }).drawImage(img, 0, 0, w, h); return c;
+    }
+    function clearViews() {
+        S.views.forEach(v => { if (v.rvec) { v.rvec.delete(); v.tvec.delete(); } });
+        S.views = []; S.size = null; S.sel = -1; S.result = null; renderViewList(); showResults(); $('btnSave').disabled = true; $('btnCalib').disabled = true;
+    }
+    function setBoard(cfg) { for (const [k, v] of Object.entries(cfg)) $(k).value = v; updateBoardUi(); buildCharuco(); }
+    async function runSample() {
+        await stopCamera(); clearViews(); S.source = 'sample'; $('fixK3').checked = false; // default flags, as the C++ reference
+        setBoard({ boardType: 'chess', cols: 9, rows: 6, square: 25 }); // the square size only scales the poses, not K
+        const names = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '11', '12', '13', '14'];
+        for (const n of names) {
+            const c = toCanvas(await loadImage(`samples/left${n}.jpg`));
+            const m = cv.imread(c), det = detectBoard(m); m.delete();
+            if (det) addView(c, det, `left${n}`);
+            $('status').textContent = `Finding corners: left${n}.jpg`;
+            await new Promise(r => setTimeout(r, 0));
+        }
+        $('status').textContent = 'OpenCV.js is ready';
+        return runCalibration();
+    }
+
+    // ---------- 1b. rendered ChArUco views with a known camera (ground truth) ----------
+    // The board image is mapped into each view by hand: for every output pixel, remove the lens distortion
+    // (fixed-point iteration), intersect the viewing ray with the board plane and look up the board pixel (cv.remap).
+    const Rx = a => [1, 0, 0, 0, Math.cos(a), -Math.sin(a), 0, Math.sin(a), Math.cos(a)];
+    const Ry = a => [Math.cos(a), 0, Math.sin(a), 0, 1, 0, -Math.sin(a), 0, Math.cos(a)];
+    const Rz = a => [Math.cos(a), -Math.sin(a), 0, Math.sin(a), Math.cos(a), 0, 0, 0, 1];
+    const mul = (A, B) => { const C = new Array(9).fill(0); for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) for (let k = 0; k < 3; k++) C[3 * i + j] += A[3 * i + k] * B[3 * k + j]; return C; };
+    function inv3(m) {
+        const [a, b, c, d, e, f, g, h, i] = m, A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g, det = a * A + b * B + c * C;
+        return [A, -(b * i - c * h), b * f - c * e, B, a * i - c * g, -(a * f - c * d), C, -(a * h - b * g), a * e - b * d].map(x => x / det);
+    }
+    async function runCharucoSample() {
+        await stopCamera(); clearViews(); S.source = 'charuco-sample'; $('fixK3').checked = true; // the rendering lens has k3 = 0
+        setBoard({ boardType: 'charuco', cols: 7, rows: 5, square: 40, marker: 30, dict: 'DICT_5X5_100' });
+        const SQ = 120, MARGIN = 60; // board image: 120 px per square, white paper margin
+        const boardImg = new cv.Mat(); board.generateImage(new cv.Size(7 * SQ + 2 * MARGIN, 5 * SQ + 2 * MARGIN), boardImg, MARGIN, 1);
+        const { w, h, fx, fy, cx, cy, k1, k2 } = SYN;
+        const mapX = new cv.Mat(h, w, cv.CV_32F), mapY = new cv.Mat(h, w, cv.CV_32F), out = new cv.Mat(), rgba = new cv.Mat();
+        const poses = [[0, 0, 0, 0, 0, 420], [25, 0, 5, -40, -30, 430], [-25, 0, -5, 40, 30, 430], [0, 30, 0, -60, 20, 450], [0, -30, 8, 60, -20, 450],
+            [20, 25, -10, -80, -60, 480], [-20, -25, 10, 80, 60, 480], [-30, 20, 15, 70, -70, 520], [30, -20, -15, -70, 70, 520], [10, 10, 30, 0, 0, 380],
+            [40, 0, 0, 0, 60, 500], [0, 40, -20, 30, 0, 500]];
+        let k = 0;
+        for (const [ax, ay, az, tx, ty, tz] of poses) {
+            const d2r = Math.PI / 180, R = mul(Rz(az * d2r), mul(Ry(ay * d2r), Rx(ax * d2r)));
+            // board point (X, Y, 0) in mm, centred on the board -> camera: H = [r1 r2 t] (normalised image coordinates)
+            const bw = 7 * 40, bh = 5 * 40;
+            const t = [tx - (R[0] * bw / 2 + R[1] * bh / 2), ty - (R[3] * bw / 2 + R[4] * bh / 2), tz - (R[6] * bw / 2 + R[7] * bh / 2)];
+            const Hi = inv3([R[0], R[1], t[0], R[3], R[4], t[1], R[6], R[7], t[2]]);
+            for (let v = 0; v < h; v++) for (let u = 0; u < w; u++) {
+                const xd = (u - cx) / fx, yd = (v - cy) / fy; let x = xd, y = yd;
+                for (let it = 0; it < 8; it++) { const r2 = x * x + y * y, s = 1 + k1 * r2 + k2 * r2 * r2; x = xd / s; y = yd / s; }
+                const X = Hi[0] * x + Hi[1] * y + Hi[2], Y = Hi[3] * x + Hi[4] * y + Hi[5], Z = Hi[6] * x + Hi[7] * y + Hi[8];
+                const p = v * w + u;
+                // board mm -> board image px (the printed board starts at the margin, 120 px = 40 mm)
+                mapX.data32F[p] = Z > 0 ? MARGIN + X / Z * SQ / 40 : -1e4; mapY.data32F[p] = Z > 0 ? MARGIN + Y / Z * SQ / 40 : -1e4;
+            }
+            cv.remap(boardImg, out, mapX, mapY, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(70 + 10 * (k % 4)));
+            cv.GaussianBlur(out, out, new cv.Size(3, 3), 0.8); // a little lens blur
+            cv.cvtColor(out, rgba, cv.COLOR_GRAY2RGBA);
+            const c = document.createElement('canvas'); c.width = w; c.height = h; cv.imshow(c, rgba);
+            const det = detectBoard(rgba);
+            if (det) addView(c, det, `render ${++k}`); else k++;
+            $('status').textContent = `Rendering ChArUco view ${k} / ${poses.length}`;
+            await new Promise(r => setTimeout(r, 0));
+        }
+        [boardImg, mapX, mapY, out, rgba].forEach(m => m.delete());
+        $('status').textContent = 'OpenCV.js is ready';
+        return runCalibration();
+    }
+
+    // ---------- 1c. live camera ----------
+    let camMat = null, camCanvas = null, camCtx = null;
+    async function startCamera() {
+        clearViews(); S.source = 'camera';
+        // 640x480: the resolution the AR pages ask for (a calibration is only valid for the same sensor mode / aspect ratio)
+        S.stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+        S.video = document.createElement('video'); S.video.muted = true; S.video.playsInline = true; S.video.srcObject = S.stream; await S.video.play();
+        camCanvas = document.createElement('canvas'); camCanvas.width = S.video.videoWidth; camCanvas.height = S.video.videoHeight;
+        camCtx = camCanvas.getContext('2d', { willReadFrequently: true });
+        if (camMat) camMat.delete(); camMat = new cv.Mat(camCanvas.height, camCanvas.width, cv.CV_8UC4);
+        S.running = true; $('btnCam').textContent = 'Stop camera'; $('btnCapture').disabled = false;
+        camLoop();
+    }
+    async function stopCamera() {
+        S.running = false;
+        if (S.stream) S.stream.getTracks().forEach(t => t.stop());
+        S.stream = null; S.video = null; $('btnCam').textContent = 'Start camera'; $('btnCapture').disabled = true;
+    }
+    let lastDet = null;
+    function camLoop() {
+        if (!S.running) return;
+        const w = camCanvas.width, h = camCanvas.height;
+        camCtx.drawImage(S.video, 0, 0, w, h);
+        camMat.data.set(camCtx.getImageData(0, 0, w, h).data);
+        lastDet = detectBoard(camMat, true);
+        const view = $('view'); fitCanvas(view, w, h); view.getContext('2d').drawImage(camCanvas, 0, 0);
+        drawOverlay(lastDet, w, h, '#ffd600');
+        if (S.result) showUndistorted(camCanvas);
+        // auto capture: the board is found, at least a second since the last capture, and it adds 2+ new coverage cells
+        // (or tilts differently: we keep it simple and only look at coverage, plus 1 view per 3 s anyway)
+        if (lastDet && $('auto').checked && performance.now() - S.lastAuto > 1000) {
+            const before = coverage().size, after = coverage([...S.views, { det: lastDet, w, h }]).size;
+            if (after - before >= 2 || performance.now() - S.lastAuto > 3000) capture();
+        }
+        requestAnimationFrame(camLoop);
+    }
+    function capture() {
+        if (!lastDet || !camCanvas) return;
+        const c = toCanvas(camCanvas);
+        addView(c, lastDet, `cam ${S.views.length + 1}`);
+        S.lastAuto = performance.now();
+        if (S.views.length >= 3 && S.views.length % 3 === 0) runCalibration(); // refresh the estimate as views come in
+    }
+
+    // ---------- own photos ----------
+    async function loadFiles(files) {
+        await stopCamera();
+        if (S.source !== 'photos') clearViews();
+        S.source = 'photos';
+        let found = 0;
+        for (const file of files) {
+            const url = URL.createObjectURL(file);
+            const c = toCanvas(await loadImage(url)); URL.revokeObjectURL(url);
+            const m = cv.imread(c), det = detectBoard(m); m.delete();
+            if (det && addView(c, det, file.name.slice(0, 14))) found++;
+            await new Promise(r => setTimeout(r, 0));
+        }
+        $('info').textContent = `Board found in ${found} of ${files.length} photos (board settings: ${$('boardType').selectedOptions[0].text}, ${$('cols').value}x${$('rows').value}).`;
+        if (S.views.length >= 3) runCalibration();
+    }
+
+    // ---------- board download ----------
+    function downloadBoard() {
+        const c = boardCfg(), PX = 100; // 100 px per square
+        let img;
+        if (c.type === 'charuco') {
+            img = new cv.Mat();
+            buildCharuco();
+            board.generateImage(new cv.Size(c.cols * PX + 2 * PX / 2, c.rows * PX + 2 * PX / 2), img, PX / 2, 1);
+        } else { // (inner corners + 1) squares, black top-left square, white margin
+            const nx = c.cols + 1, ny = c.rows + 1, m = PX / 2;
+            img = new cv.Mat(ny * PX + 2 * m, nx * PX + 2 * m, cv.CV_8U, new cv.Scalar(255));
+            for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) if ((x + y) % 2 === 0)
+                cv.rectangle(img, new cv.Point(m + x * PX, m + y * PX), new cv.Point(m + (x + 1) * PX - 1, m + (y + 1) * PX - 1), new cv.Scalar(0), -1);
+        }
+        const cnv = document.createElement('canvas'); cv.imshow(cnv, img); img.delete();
+        const a = document.createElement('a');
+        a.download = c.type === 'charuco' ? `charuco_${c.cols}x${c.rows}_${c.dict}_sq${c.square}mm_m${c.marker}mm.png` : `chessboard_${c.cols}x${c.rows}_inner_sq${c.square}mm.png`;
+        a.href = cnv.toDataURL('image/png'); a.click();
+        $('info').textContent = `Print ${a.download} so that one square measures ${c.square} mm (scale to fit off; measure it and enter the real size), and glue it to something flat.`;
+    }
+
+    // ---------- save ----------
+    function save() {
+        const r = S.result; if (!r) return;
+        const data = { width: r.width, height: r.height, fx: r.fx, fy: r.fy, cx: r.cx, cy: r.cy, dist: r.dist, rms: r.rms, date: new Date().toISOString() };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        showSaved('Saved. ');
+    }
+    function showSaved(prefix = '') {
+        let s = null; try { s = JSON.parse(localStorage.getItem(STORAGE_KEY)); } catch (e) { }
+        $('btnForget').hidden = !s;
+        if (s) $('info').textContent = `${prefix}Saved calibration: ${s.width}x${s.height}, fx ${s.fx.toFixed(1)}, fy ${s.fy.toFixed(1)}, cx ${s.cx.toFixed(1)}, cy ${s.cy.toFixed(1)}, rms ${s.rms.toFixed(3)} px (${s.date.slice(0, 10)}). Used by the camera modes of the AR pages.`;
+    }
+
+    (async () => {
+        cv = await window.cv; // custom Emscripten build: `cv` is a Promise (our `let cv` shadows the global)
+        updateBoardUi(); buildCharuco();
+        $('status').textContent = 'OpenCV.js is ready';
+        $('btnSample').onclick = runSample;
+        $('btnCharucoSample').onclick = runCharucoSample;
+        $('btnCam').onclick = async () => {
+            if (S.stream) return stopCamera();
+            try { await startCamera(); } catch (e) { $('info').textContent = 'Camera not available: ' + e.message; }
+        };
+        $('btnCapture').onclick = capture;
+        $('btnCalib').onclick = runCalibration;
+        $('btnSave').onclick = save;
+        $('btnClear').onclick = clearViews;
+        $('btnForget').onclick = () => { localStorage.removeItem(STORAGE_KEY); $('btnForget').hidden = true; $('info').textContent = 'Saved calibration deleted.'; };
+        $('btnDownload').onclick = downloadBoard;
+        $('files').onchange = e => loadFiles([...e.target.files]);
+        $('boardType').onchange = () => { updateBoardUi(); buildCharuco(); };
+        for (const id of ['cols', 'rows', 'square', 'marker', 'dict']) $(id).onchange = buildCharuco;
+        $('alpha').oninput = () => { const v = S.views[S.sel]; if (v && !S.running) showUndistorted(v.canvas); };
+        $('fixK3').onchange = () => { if (S.result) runCalibration(); };
+        window.__debug = { runSample, runCharucoSample, calibrate: runCalibration };
+        showSaved();
+        await runSample();
+    })();
+    </script>
+</body>
+</html>

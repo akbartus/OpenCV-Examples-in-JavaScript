@@ -1,0 +1,924 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Curved Image Tracking (label on a cylinder) · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <script src="../assets/calibration.js"></script>
+    <style>
+        #ref, #unwrap { width: 420px; max-width: 100%; height: auto; }
+        .side { display: flex; flex-direction: column; gap: 12px; }
+        .card ul, .card ol { margin: 6px 0; padding-left: 22px; }
+        .card li { margin: 4px 0; }
+        table.res { border-collapse: collapse; font-size: 14px; margin: 8px 0; }
+        table.res td, table.res th { border-bottom: 1px solid var(--outline-variant, #ddd); padding: 4px 10px; text-align: left; }
+        .legend span { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; }
+        .legend i { width: 16px; height: 3px; border-radius: 2px; display: inline-block; }
+        .lg-label { background: #00e676; } .lg-wire { background: #b3e5fc; } .lg-pts { background: #ffd600; }
+        .lg-box { background: #ffab40; } .lg-x { background: #ff1744; } .lg-up { background: #d500f9; } .lg-front { background: #2979ff; }
+        .credit { font-size: 13px; color: var(--on-surface-variant); max-width: 760px; }
+        input[type=number] { width: 5em; }
+    </style>
+</head>
+
+<body>
+    <h1>Curved image tracking (a label on a cylinder)</h1>
+    <p class="lead">Tracks a picture wrapped around a cylinder, like the label of a can or a bottle. The flat label
+        is registered on a 3D cylinder model (a label pixel at arc length <i>u</i> sits at angle <i>u / r</i> around the
+        axis), so every ORB feature matched in a frame is a 3D-2D correspondence and <code>solvePnPRansac</code> gives the
+        6-DoF pose. Optical flow follows the points between detections, and the pose drives a 3D overlay and an
+        "unwrapped" view of the label computed with <code>cv.remap</code>.</p>
+    <span id="status">Loading OpenCV.js…</span>
+    <div class="toolbar">
+        <button id="btnVideo" disabled>Play synthetic video</button>
+        <button id="btnCam" class="outlined" disabled>Start camera</button>
+        <button id="btnStep" class="outlined" disabled>Step</button>
+        <label><input type="checkbox" id="kalman" checked> Kalman filter</label>
+        <label><input type="checkbox" id="showPts" checked> Points</label>
+        <label><input type="checkbox" id="showWire" checked> Wireframe</label>
+        <label><input type="checkbox" id="showAR" checked> AR content</label>
+    </div>
+    <div class="toolbar">
+        <label>Cylinder
+            <select id="preset">
+                <option value="can">Drink can (r = 3.3 cm, label 14 cm)</option>
+                <option value="bottle">Bottle (r = 4 cm, label 17.5 cm)</option>
+                <option value="custom">Custom</option>
+            </select>
+        </label>
+        <label>Radius (cm) <input id="radius" type="number" value="3.3" min="1" max="30" step="0.05"></label>
+        <label title="Measured width (arc length) of your printed label">Print width (cm) <input id="printW" type="number" value="14" min="3" max="120" step="0.1"></label>
+        <label>Camera horizontal FOV (°) <input id="fov" type="range" min="30" max="100" value="60"> <span id="fovVal">60</span></label>
+        <a id="dlLabel" href="printable_label_can.pdf" download>Download printable label (can, PDF)</a>
+    </div>
+    <p id="calibNote" class="lead" hidden></p>
+    <div class="row">
+        <figure>
+            <div class="stage"><canvas id="view" width="640" height="480"></canvas></div>
+            <figcaption class="legend">
+                <span><i class="lg-label"></i>label outline on the cylinder</span>
+                <span><i class="lg-wire"></i>cylinder</span>
+                <span><i class="lg-pts"></i>tracked points</span>
+                <span><i class="lg-box"></i>AR box on the label (blue face points out)</span>
+                <span><i class="lg-x"></i>x</span><span><i class="lg-up"></i>up (−y)</span><span><i class="lg-front"></i>label centre (−z)</span>
+            </figcaption>
+        </figure>
+        <div class="side">
+            <figure>
+                <canvas id="unwrap" width="280" height="160"></canvas>
+                <figcaption>Unwrapped: the current frame mapped back onto the flat label with <code>cv.remap</code>
+                    (maps from <code>cv.projectPoints</code> of the cylinder surface; grey = the side facing away).</figcaption>
+            </figure>
+            <figure>
+                <canvas id="ref" width="420" height="240"></canvas>
+                <figcaption id="refCap">The flat label: model keypoints (yellow) and the points tracked now (green).</figcaption>
+            </figure>
+        </div>
+    </div>
+    <pre id="info"></pre>
+
+    <div class="card">
+        <h3>How it works</h3>
+        <ol>
+            <li><b>Cylinder model.</b> The label is <i>w</i> × <i>h</i> cm (printed width = arc length) and is wrapped
+                around a cylinder of radius <i>r</i>, so it spans the angle <i>w / r</i> (243° on the can). Label point
+                (<i>u</i>, <i>v</i>) in cm is the 3D point θ = (<i>u</i> − <i>w</i>/2) / <i>r</i>,
+                <i>X</i> = <i>r</i> sin θ, <i>Y</i> = <i>v</i> − <i>h</i>/2, <i>Z</i> = −<i>r</i> cos θ: <i>y</i> runs down
+                the axis, the label centre faces −<i>z</i>, and the outward normal is (sin θ, 0, −cos θ).</li>
+            <li><b>Registration (view synthesis).</b> ORB alone does not match a picture that is strongly curved. So the
+                label is first "wrapped" in software: <code>cv.remap</code> renders how the cylinder looks from 7 directions
+                around it (every 40°) and from two heights (vertical squeeze 0.95 and 0.7), ORB runs on each view, and every
+                keypoint is mapped back to its label position and 3D point. Keypoints seen more than 70° from a view's
+                centre are dropped (too oblique).</li>
+            <li><b>DETECT.</b> ORB on the frame, k-nearest-neighbour matching with Lowe's ratio test (0.8, against the nearest descriptor of another label point),
+                <code>solvePnPRansac</code> (AP3P, 6 px), then an iterative refinement. The cylinder points are not
+                coplanar, so there is no planar flip ambiguity, but a pose is accepted only when 90 % of its inliers lie on
+                the side of the cylinder that faces the camera (normal · (camera − point) &gt; 0).</li>
+            <li><b>TRACK.</b> Lucas-Kanade optical flow with a forward-backward check (1 px), <code>solvePnP</code>
+                (iterative, from the previous pose), points that reproject more than 3 px away are dropped, and so are
+                points that turn to the limb of the cylinder. New Shi-Tomasi corners are taken inside the projected label
+                (away from the limb) and get their 3D point by intersecting their viewing ray with the cylinder. Every 15
+                frames ORB re-anchors the points on the label, but only inside the projected label outline and only against
+                model keypoints that face the camera, which keeps it cheap; its pose must stay close to the tracked one. Lost: back to DETECT.</li>
+            <li><b>Kalman filter.</b> A constant-velocity filter on the position and on the rotation as a quaternion
+                (kept in the same hemisphere from frame to frame), as on the
+                <a href="../textured_3d_tracking/index.html">textured 3D tracking</a> page but without its Euler-angle
+                singularity, which a cylinder seen from the side would hit.</li>
+            <li><b>Overlay and unwrap.</b> Everything is drawn with the pose and the camera matrix (incl. distortion when a
+                calibration is saved): the cylinder, the label outline on the curved surface (dashed where it is behind),
+                axes on the lid, a box sticking out of the label centre and text running around the can. The box is defined in
+                the can's own coordinates (cm), so it only stays glued to the label, blue face pointing outwards, if the
+                rotation and translation are both right; when the label turns away the can hides the box and its edges
+                are drawn dashed. The
+                unwrapped view projects a grid of label points with <code>cv.projectPoints</code> and samples the frame
+                there with <code>cv.remap</code>; if the pose is right, the label appears flat and still.</li>
+        </ol>
+        <p><b>Synthetic video:</b> rendered by <code>tools/asset_generators/curved_label_gen.py</code> (ray tracing a
+            12 cm tall can, r = 3.3 cm, with the 14 × 8 cm label on a desk, a 60° pinhole camera, 2 × 2 supersampling,
+            motion blur, noise, H.264). The true pose of every frame is in <code>cylinder_label_gt.json</code>, so the page
+            reports rotation and position errors and the mean pixel distance of the visible label points (estimated vs true
+            pose). The camera swings up to 115° around the can, so near the ends of the clip the label is seen at the limb.</p>
+        <p><b>Camera mode:</b> print the label (PDF above, at 100 %), measure the printed width and enter it, wrap it around
+            a can or bottle of the given radius without gaps, and point the camera at it. A camera calibration saved on the
+            <a href="../camera_calibration/index.html">camera calibration</a> page is used automatically; otherwise set the FOV
+            (a typical webcam has about 60°). A wrong radius or width makes the overlay slide when the can turns.</p>
+    </div>
+
+    <div class="card" id="results">
+        <h3>Measured on the synthetic video</h3>
+        <p>Every frame 0-419 processed in order with <code>window.__videoFrame(i)</code> (desktop Chrome, FOV 60°,
+            errors of the raw pose, before the Kalman filter):</p>
+        <table class="res">
+            <tr><th>Frames with a pose</th><td>420 / 420 (1 detection at frame 0, then tracking; 25 of 33 re-anchors accepted)</td></tr>
+            <tr><th>Visible label points vs ground truth</th><td>mean 0.83 px, median 0.74 px, max 2.3 px</td></tr>
+            <tr><th>Rotation / position error</th><td>mean 0.96° / 1.9 mm (median 0.84° / 1.2 mm), camera 18-26 cm away</td></tr>
+            <tr><th>Reprojection RMS of the tracked points</th><td>0.97 px</td></tr>
+            <tr><th>Time per frame</th><td>tracking ~6 ms (median; mean 7.8 ms incl. re-anchors), detection ~40-65 ms;
+                drawing + unwrap ~1 ms</td></tr>
+            <tr><th>Detection alone (every 10th frame from scratch)</th><td>42 / 42 found, mean error 0.63 px</td></tr>
+            <tr><th>Real-time playback (6 s)</th><td>the video keeps 30 fps; 156 of ~180 presented frames processed, all with a pose</td></tr>
+        </table>
+        <p>Two details mattered. The synthetic views overlap, so one label point is often in the model two or three
+            times; a plain ratio test against the second-nearest descriptor then rejects most good matches. Comparing with
+            the nearest descriptor of a <i>different</i> label point (k = 4) roughly triples the matches. And a re-anchor
+            must stay close to the tracked pose (&lt; 8°, &lt; 15 % of the distance): once a wrong RANSAC pose was
+            accepted, the new corners were ray-cast onto it and agreed with it, and the tracker followed a pose 70° off
+            for 50 frames.</p>
+    </div>
+
+    <p class="credit">Label picture: Pieter Bruegel the Elder, <i>Netherlandish Proverbs</i> (1559), public domain,
+        <a href="https://commons.wikimedia.org/wiki/File:Pieter_Brueghel_the_Elder_-_The_Dutch_Proverbs_-_Google_Art_Project.jpg">Google Art Project scan via Wikimedia Commons</a>;
+        a horizontal band cropped to 1120 × 640 px (<code>label_proverbs.jpg</code>). Desk in the synthetic video:
+        <a href="https://polyhaven.com/a/natural_walnut_veneer">"Natural Walnut Veneer"</a> texture by the Poly Haven team (Rico Cilliers, Dario Barresi, Charlotte Baglioni, Jenelle van Heerden, Dimitrios Savva, Amal Kumar, Rob Tuytel),
+        Poly Haven, CC0 (<a href="https://commons.wikimedia.org/wiki/File:Natural_walnut_veneer_diff_8k_(JPG).jpg">via Wikimedia Commons</a>).
+        Video, ground truth and printable PDFs rendered for this repository (<code>tools/asset_generators/curved_label_gen.py</code>).</p>
+
+    <script>
+        /* =====================================================================================
+         * Tracking a label wrapped around a cylinder (model-based, like the textured 3D tracking page)
+         *
+         *  1. REGISTRATION: label pixel (u, v) -> 3D point on the cylinder. ORB keypoints of synthetic views of the
+         *     wrapped label (cv.remap) are stored with their 3D points and angles theta.
+         *  2. DETECT: ORB in the frame -> knnMatch (ratio test) -> solvePnPRansac (AP3P) -> refine; inliers must face
+         *     the camera.
+         *  3. TRACK: LK optical flow (forward-backward) -> solvePnP (previous pose as guess) -> drop outliers and points
+         *     at the limb; top up with Shi-Tomasi corners ray-cast onto the cylinder; re-anchor with ORB inside the
+         *     projected label every 15 frames; DETECT when lost.
+         *  4. KALMAN: constant velocity on position + quaternion.
+         *  5. DISPLAY: wireframe, label outline, axes, AR box and text (canvas 2D) + unwrapped label (cv.remap).
+         *
+         * Model frame (cm): y down the cylinder axis, origin on the axis at the label's vertical middle, the label
+         * centre faces -z. The label image is 1120 x 640 px.
+         * ===================================================================================== */
+        const $ = id => document.getElementById(id);
+        const W = 640, H = 480;
+        const MIN_INLIERS = 15, MIN_TRACKED = 15, MAX_TRACK = 220, MAX_RMS = 4, REANCHOR_EVERY = 15;
+        const LABEL_URL = 'label_proverbs.jpg', LABEL_PX = [1120, 640];
+        const PRESETS = { can: { r: 3.3, w: 14, pdf: 'printable_label_can.pdf' }, bottle: { r: 4.0, w: 17.5, pdf: 'printable_label_bottle.pdf' } };
+        const VIDEO_URL = 'cylinder_label.mp4', GT_URL = 'cylinder_label_gt.json', VIDEO_FPS = 30, VIDEO_FRAMES = 420;
+
+        window.Module = { onRuntimeInitialized: init };
+
+        const DEG = Math.PI / 180;
+        const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : NaN;
+        const median = a => { if (!a.length) return NaN; const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; };
+
+        let orb, orbAnchor, orbModel, matcher, frameRgba, gray, prevGray, K, distCoeffs, rvec, tvec;
+        let labelImg = null, labelGray = null, model = null, gt = null;
+
+        // ---------- geometry ----------
+        // geo = { r, w, h, top, bottom } in cm; the can body reaches a quarter of the label height above and below it
+        function makeGeo(r, w) {
+            const h = w * LABEL_PX[1] / LABEL_PX[0];
+            return { r, w, h, top: -0.75 * h, bottom: 0.75 * h, th0: -w / 2 / r, th1: w / 2 / r };
+        }
+        const surf = (g, th, y) => [g.r * Math.sin(th), y, -g.r * Math.cos(th)];
+        const labelPoint = (g, u, v) => surf(g, (u - g.w / 2) / g.r, v - g.h / 2);       // u, v in cm
+
+        // ---------- camera ----------
+        let cam = { fx: 554.26, fy: 554.26, cx: (W - 1) / 2, cy: (H - 1) / 2, dist: [0, 0, 0, 0, 0] };
+        let camCalib = null;          // camera mode: intrinsics saved by ../camera_calibration (assets/calibration.js)
+        function focalFromFov(deg) { return (W / 2) / Math.tan(deg * Math.PI / 360); }
+        function updateIntrinsics() {
+            const f = focalFromFov(+$('fov').value);
+            cam = camCalib ? { fx: camCalib.fx, fy: camCalib.fy, cx: camCalib.cx, cy: camCalib.cy, dist: [0, 1, 2, 3, 4].map(i => camCalib.dist[i] || 0) }
+                : { fx: f, fy: f, cx: (W - 1) / 2, cy: (H - 1) / 2, dist: [0, 0, 0, 0, 0] };
+            if (K) K.delete();
+            K = cv.matFromArray(3, 3, cv.CV_64F, [cam.fx, 0, cam.cx, 0, cam.fy, cam.cy, 0, 0, 1]);
+            if (distCoeffs) distCoeffs.delete();
+            distCoeffs = cv.matFromArray(5, 1, cv.CV_64F, cam.dist);
+            $('fovVal').textContent = $('fov').value;
+            resetTracker();
+        }
+        // pinhole projection with OpenCV's radial-tangential distortion (k1, k2, p1, p2, k3)
+        function project(R, t, P) {
+            const x = R[0] * P[0] + R[1] * P[1] + R[2] * P[2] + t[0], y = R[3] * P[0] + R[4] * P[1] + R[5] * P[2] + t[1],
+                z = R[6] * P[0] + R[7] * P[1] + R[8] * P[2] + t[2];
+            let a = x / z, b = y / z;
+            const [k1, k2, p1, p2, k3] = cam.dist;
+            if (k1 || k2 || p1 || p2 || k3) {
+                const r2 = a * a + b * b, rad = 1 + r2 * (k1 + r2 * (k2 + r2 * k3));
+                [a, b] = [a * rad + 2 * p1 * a * b + p2 * (r2 + 2 * a * a), b * rad + p1 * (r2 + 2 * b * b) + 2 * p2 * a * b];
+            }
+            return [cam.fx * a + cam.cx, cam.fy * b + cam.cy, z];
+        }
+        // pixel -> normalised viewing direction (iterative undistortion, as cv.undistortPoints does)
+        function unproject(u, v) {
+            const x0 = (u - cam.cx) / cam.fx, y0 = (v - cam.cy) / cam.fy, [k1, k2, p1, p2, k3] = cam.dist;
+            let a = x0, b = y0;
+            if (k1 || k2 || p1 || p2 || k3) for (let i = 0; i < 6; i++) {
+                const r2 = a * a + b * b, rad = 1 + r2 * (k1 + r2 * (k2 + r2 * k3));
+                a = (x0 - 2 * p1 * a * b - p2 * (r2 + 2 * a * a)) / rad; b = (y0 - p1 * (r2 + 2 * b * b) - 2 * p2 * a * b) / rad;
+            }
+            return [a, b, 1];
+        }
+        const R33 = () => { const m = new cv.Mat(); cv.Rodrigues(rvec, m); const r = Array.from(m.data64F); m.delete(); return r; };
+        function rodrigues(rv) {
+            const th = Math.hypot(...rv); if (th < 1e-12) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+            const [x, y, z] = rv.map(v => v / th), c = Math.cos(th), s = Math.sin(th), C = 1 - c;
+            return [c + x * x * C, x * y * C - z * s, x * z * C + y * s, y * x * C + z * s, c + y * y * C, y * z * C - x * s, z * x * C - y * s, z * y * C + x * s, c + z * z * C];
+        }
+        // camera centre in model coordinates: C = -R^T t
+        const cameraCentre = (R, t) => [-(R[0] * t[0] + R[3] * t[1] + R[6] * t[2]), -(R[1] * t[0] + R[4] * t[1] + R[7] * t[2]), -(R[2] * t[0] + R[5] * t[1] + R[8] * t[2])];
+        // cosine between the surface normal at (theta, y) and the direction to the camera (> 0: the point faces the camera)
+        function facing(g, C, th, y) {
+            const P = surf(g, th, y), dx = C[0] - P[0], dy = C[1] - P[1], dz = C[2] - P[2];
+            return (Math.sin(th) * dx - Math.cos(th) * dz) / Math.hypot(dx, dy, dz);
+        }
+        // the label's angle intervals that face the camera with cos > minCos (the label may wrap past +-180 degrees)
+        function visibleIntervals(g, C, minCos, inset) {
+            const rho = Math.hypot(C[0], C[2]); if (rho <= g.r) return [];
+            const thc = Math.atan2(C[0], -C[2]);
+            // facing cos at angle d from thc (ignoring the height): (rho cos d - r) / dist; find the limit d numerically
+            let lo = 0, hi = Math.acos(g.r / rho);
+            for (let i = 0; i < 30; i++) { const d = (lo + hi) / 2, f = (rho * Math.cos(d) - g.r) / Math.hypot(rho * Math.sin(d), rho * Math.cos(d) - g.r, C[1]); if (f > minCos) lo = d; else hi = d; }
+            const out = [], a0 = g.th0 + inset / g.r, b0 = g.th1 - inset / g.r;
+            for (const k of [-2 * Math.PI, 0, 2 * Math.PI]) {
+                const a = Math.max(a0, thc + k - lo), b = Math.min(b0, thc + k + lo);
+                if (b > a) out.push([a, b]);
+            }
+            return out;
+        }
+        // projected outline of the visible part of the label (one polygon per interval)
+        function labelPolygons(g, R, t, minCos, inset) {
+            const C = cameraCentre(R, t);
+            return visibleIntervals(g, C, minCos, inset).map(([a, b]) => {
+                const N = 24, pts = [];
+                for (let k = 0; k <= N; k++) pts.push(project(R, t, surf(g, a + (b - a) * k / N, -g.h / 2 + inset)));
+                for (let k = N; k >= 0; k--) pts.push(project(R, t, surf(g, a + (b - a) * k / N, g.h / 2 - inset)));
+                return pts;
+            });
+        }
+        function polygonMask(polys, dilate) {
+            const mask = cv.Mat.zeros(H, W, cv.CV_8U), mv = new cv.MatVector();
+            for (const p of polys) { const m = cv.matFromArray(p.length, 1, cv.CV_32SC2, p.flatMap(q => [Math.round(q[0]), Math.round(q[1])])); mv.push_back(m); m.delete(); }
+            if (mv.size()) cv.fillPoly(mask, mv, new cv.Scalar(255));
+            mv.delete();
+            if (dilate) { const k = cv.Mat.ones(dilate, dilate, cv.CV_8U); cv.dilate(mask, mask, k); k.delete(); }
+            return mask;
+        }
+        // intersect the viewing ray of pixel (u, v) with the cylinder; returns the label hit { P, th } or null
+        function rayCast(g, R, t, u, v, inset) {
+            const C = cameraCentre(R, t), d0 = unproject(u, v);
+            const d = [R[0] * d0[0] + R[3] * d0[1] + R[6] * d0[2], R[1] * d0[0] + R[4] * d0[1] + R[7] * d0[2], R[2] * d0[0] + R[5] * d0[1] + R[8] * d0[2]];
+            const a = d[0] * d[0] + d[2] * d[2], b = 2 * (C[0] * d[0] + C[2] * d[2]), c = C[0] * C[0] + C[2] * C[2] - g.r * g.r, disc = b * b - 4 * a * c;
+            if (disc <= 0) return null;
+            const s = (-b - Math.sqrt(disc)) / (2 * a); if (s <= 0) return null;
+            const P = [C[0] + s * d[0], C[1] + s * d[1], C[2] + s * d[2]], th = Math.atan2(P[0], -P[2]);
+            if (th < g.th0 + inset / g.r || th > g.th1 - inset / g.r || P[1] < -g.h / 2 + inset || P[1] > g.h / 2 - inset) return null;
+            return { P: surf(g, th, P[1]), th };
+        }
+
+        // ---------- 1. registration: ORB on synthetic views of the wrapped label ----------
+        const VIEW_AZ = [-120, -80, -40, 0, 40, 80, 120], VIEW_SQ = [0.95, 0.7], VIEW_MAX = 70 * DEG;
+        function buildModel(g) {
+            const m = { g, pts3d: [], th: [], uv: [], desc: new cv.Mat() };
+            const s = 320 / g.h;                                  // view resolution: px per cm (label 320 px tall)
+            const cmPerPx = g.w / LABEL_PX[0];
+            const small = new cv.Mat(), k = s * cmPerPx;          // label at the view resolution (avoid aliasing in remap)
+            cv.resize(labelGray, small, new cv.Size(Math.round(LABEL_PX[0] * k), Math.round(LABEL_PX[1] * k)), 0, 0, cv.INTER_AREA);
+            const descs = new cv.MatVector(), none = new cv.Mat();
+            const halfW = g.r * Math.sin(VIEW_MAX), vw = Math.round(2 * halfW * s);
+            for (const az of VIEW_AZ) for (const sq of VIEW_SQ) {
+                const vh = Math.round(g.h * s * sq), map = new cv.Mat(vh, vw, cv.CV_32FC2), md = map.data32F;
+                // orthographic view from azimuth az: view column x shows the angle az + asin(X / r)
+                const colU = [];
+                for (let x = 0; x < vw; x++) {
+                    const X = (x - (vw - 1) / 2) / s, th = az * DEG + Math.asin(Math.max(-1, Math.min(1, X / g.r)));
+                    const u = (th * g.r + g.w / 2) / g.w * small.cols - 0.5;
+                    colU.push(u >= 0 && u <= small.cols - 1 ? u : -10);
+                }
+                for (let y = 0; y < vh; y++) {
+                    const v = (y + 0.5) / sq - 0.5;
+                    for (let x = 0; x < vw; x++) { const i = 2 * (y * vw + x); md[i] = colU[x]; md[i + 1] = v; }
+                }
+                const view = new cv.Mat();
+                cv.remap(small, view, map, new cv.Mat(), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(110));
+                const kps = new cv.KeyPointVector(), desc = new cv.Mat();
+                orbModel.detectAndCompute(view, none, kps, desc);
+                const keep = [];
+                for (let i = 0; i < kps.size(); i++) {
+                    const p = kps.get(i).pt, X = (p.x - (vw - 1) / 2) / s;
+                    if (Math.abs(X) > g.r * Math.sin(VIEW_MAX)) continue;
+                    const th = az * DEG + Math.asin(X / g.r), u = th * g.r + g.w / 2, v = (p.y + 0.5) / sq / s;
+                    if (u < 0.1 || u > g.w - 0.1 || v < 0.1 || v > g.h - 0.1) continue;     // keypoint off the label
+                    keep.push(i); m.pts3d.push(labelPoint(g, u, v)); m.th.push(th); m.uv.push([u, v]);
+                }
+                if (keep.length) {
+                    const sel = new cv.Mat(keep.length, desc.cols, desc.type());
+                    keep.forEach((r, j) => sel.data.set(desc.data.subarray(r * desc.cols, (r + 1) * desc.cols), j * desc.cols));
+                    descs.push_back(sel); sel.delete();
+                }
+                [map, view, kps, desc].forEach(x => x.delete());
+            }
+            cv.vconcat(descs, m.desc);
+            descs.delete(); none.delete(); small.delete();
+            buildUnwrapGrid(m);
+            return m;
+        }
+
+        // ---------- tracker state ----------
+        const T = { mode: 'DETECT', pts2d: [], pts3d: [], th: [], seeded: 0, sinceAnchor: 0, rms: 0, how: '', matches: 0 };
+        function resetTracker() { T.mode = 'DETECT'; T.pts2d = []; T.pts3d = []; T.th = []; kalman.reset(); }
+        function filterPoints(keep) {
+            const p2 = [], p3 = [], th = [];
+            keep.forEach((k, i) => { if (k) { p2.push(T.pts2d[2 * i], T.pts2d[2 * i + 1]); p3.push(T.pts3d[i]); th.push(T.th[i]); } });
+            T.pts2d = p2; T.pts3d = p3; T.th = th;
+        }
+        // solvePnP (iterative) on the point set, drop points that reproject > 3 px away, solve again; returns the RMS
+        function solvePose(useGuess) {
+            let rms = Infinity;
+            for (let pass = 0; pass < 2; pass++) {
+                const n = T.pts3d.length;
+                if (n < 6) return Infinity;
+                const obj = cv.matFromArray(n, 1, cv.CV_64FC3, T.pts3d.flat()), img = cv.matFromArray(n, 1, cv.CV_64FC2, T.pts2d);
+                cv.solvePnP(obj, img, K, distCoeffs, rvec, tvec, useGuess, cv.SOLVEPNP_ITERATIVE);
+                obj.delete(); img.delete();
+                const R = R33(), t = Array.from(tvec.data64F), err = [];
+                for (let i = 0; i < n; i++) { const p = project(R, t, T.pts3d[i]); err.push(Math.hypot(p[0] - T.pts2d[2 * i], p[1] - T.pts2d[2 * i + 1])); }
+                const keep = err.map(e => e < 3);
+                rms = Math.sqrt(mean(err.filter((e, i) => keep[i]).map(e => e * e)));
+                filterPoints(keep);
+                if (keep.every(Boolean)) break;
+                useGuess = true;
+            }
+            return rms;
+        }
+
+        // ---------- 2. detection ----------
+        // guess = false: whole frame, all model keypoints. guess = true (re-anchor): ORB only inside the projected label,
+        // matched only against model keypoints that face the camera in the current pose.
+        function matchAndRansac(guess) {
+            const g = model.g, kps = new cv.KeyPointVector(), desc = new cv.Mat();
+            let mask, train = model.desc, rows = null;
+            if (guess) {
+                const R = R33(), t = Array.from(tvec.data64F), C = cameraCentre(R, t);
+                rows = [];
+                model.pts3d.forEach((P, i) => { if (facing(g, C, model.th[i], P[1]) > 0.15) rows.push(i); });
+                train = new cv.Mat(rows.length, model.desc.cols, model.desc.type());
+                const c = model.desc.cols;
+                rows.forEach((r, j) => train.data.set(model.desc.data.subarray(r * c, (r + 1) * c), j * c));
+                mask = polygonMask(labelPolygons(g, R, t, 0.05, 0), 25);
+                orbAnchor.detectAndCompute(gray, mask, kps, desc);
+            } else { mask = new cv.Mat(); orb.detectAndCompute(gray, mask, kps, desc); }
+            const obj = [], img = [], ths = [];
+            if (desc.rows > 0 && train.rows > 1) {
+                const matches = new cv.DMatchVectorVector();
+                // Lowe's ratio test, but against the best match of a DIFFERENT place on the label: the synthetic views
+                // overlap, so the same label point is often in the model two or three times with similar descriptors
+                matcher.knnMatch(desc, train, matches, 4);
+                const idx = j => rows ? rows[j] : j;
+                for (let i = 0; i < matches.size(); i++) {
+                    const m = matches.get(i);
+                    if (m.size() >= 2) {
+                        const a = m.get(0), ta = idx(a.trainIdx), Pa = model.pts3d[ta];
+                        let second = Infinity;
+                        for (let k = 1; k < m.size(); k++) {
+                            const b = m.get(k), Pb = model.pts3d[idx(b.trainIdx)];
+                            if (Math.hypot(Pa[0] - Pb[0], Pa[1] - Pb[1], Pa[2] - Pb[2]) > 0.3) { second = b.distance; break; }
+                        }
+                        if (a.distance < 0.8 * second) {
+                            const q = kps.get(a.queryIdx).pt;
+                            obj.push(Pa); ths.push(model.th[ta]); img.push(q.x, q.y);
+                        }
+                    }
+                    m.delete();
+                }
+                matches.delete();
+            }
+            kps.delete(); desc.delete(); mask.delete(); if (guess) train.delete();
+            T.matches = obj.length;
+            if (obj.length < MIN_INLIERS) return null;
+            const n = obj.length, O = cv.matFromArray(n, 1, cv.CV_64FC3, obj.flat()), I = cv.matFromArray(n, 1, cv.CV_64FC2, img), inl = new cv.Mat();
+            const r0 = rvec.clone(), t0 = tvec.clone();
+            const ok = cv.solvePnPRansac(O, I, K, distCoeffs, rvec, tvec, guess, guess ? 100 : 300, 6, 0.99, inl, guess ? cv.SOLVEPNP_ITERATIVE : cv.SOLVEPNP_AP3P);
+            const idx = ok ? Array.from(inl.data32S) : [];
+            O.delete(); I.delete(); inl.delete();
+            const res = { pts2d: [], pts3d: [], th: [] };
+            if (idx.length >= MIN_INLIERS && tvec.data64F[2] > 0) {
+                // plausibility: the inliers must lie on the side of the cylinder that faces the camera
+                const C = cameraCentre(R33(), Array.from(tvec.data64F));
+                const front = idx.filter(i => facing(model.g, C, ths[i], obj[i][1]) > 0);
+                if (front.length >= 0.9 * idx.length)
+                    for (const i of front) { res.pts2d.push(img[2 * i], img[2 * i + 1]); res.pts3d.push(obj[i]); res.th.push(ths[i]); }
+            }
+            if (!res.pts3d.length) { r0.copyTo(rvec); t0.copyTo(tvec); }
+            r0.delete(); t0.delete();
+            return res.pts3d.length ? res : null;
+        }
+        function detect() {
+            stats.detects++;
+            const r = matchAndRansac(false);
+            if (!r) return false;
+            T.pts2d = r.pts2d; T.pts3d = r.pts3d; T.th = r.th;
+            T.rms = solvePose(true);
+            if (T.pts3d.length < MIN_INLIERS || T.rms > MAX_RMS || tvec.data64F[2] <= 0) return false;
+            T.sinceAnchor = 0; T.how = 'DETECT';
+            topUp();
+            return true;
+        }
+
+        // ---------- 3. tracking ----------
+        let p0, p1, pBack, st, stBack, lkErr, lkWin, lkCrit;
+        function track() {
+            const n = T.pts3d.length;
+            p0.delete(); p0 = cv.matFromArray(n, 1, cv.CV_32FC2, T.pts2d);
+            cv.calcOpticalFlowPyrLK(prevGray, gray, p0, p1, st, lkErr, lkWin, 3, lkCrit);
+            cv.calcOpticalFlowPyrLK(gray, prevGray, p1, pBack, stBack, lkErr, lkWin, 3, lkCrit);   // forward-backward check
+            const keep = [];
+            for (let i = 0; i < n; i++) {
+                const x = p1.data32F[2 * i], y = p1.data32F[2 * i + 1];
+                const fb = Math.hypot(pBack.data32F[2 * i] - T.pts2d[2 * i], pBack.data32F[2 * i + 1] - T.pts2d[2 * i + 1]);
+                keep.push(st.data[i] === 1 && stBack.data[i] === 1 && fb < 1 && x >= 0 && y >= 0 && x < W && y < H);
+                T.pts2d[2 * i] = x; T.pts2d[2 * i + 1] = y;
+            }
+            filterPoints(keep);
+            if (T.pts3d.length < MIN_TRACKED) return false;
+            T.rms = solvePose(true);
+            if (T.pts3d.length < MIN_TRACKED || T.rms > MAX_RMS || tvec.data64F[2] <= 0) return false;
+            T.how = 'TRACK';
+            // drop points that turned to the limb (seen at more than ~80 degrees)
+            const C = cameraCentre(R33(), Array.from(tvec.data64F));
+            filterPoints(T.pts3d.map((P, i) => facing(model.g, C, T.th[i], P[1]) > 0.17));
+            if (++T.sinceAnchor >= REANCHOR_EVERY) {
+                const r0 = rvec.clone(), t0 = tvec.clone(), Rold = R33(), told = Array.from(tvec.data64F), r = matchAndRansac(true);
+                stats.anchorTries++;
+                // a re-anchor corrects small drift; a pose far from the tracked one is a bad RANSAC result (the new
+                // corners would be ray-cast onto it and agree with it), so it is refused
+                let close = false;
+                if (r) {
+                    const Rn = R33(), tn = Array.from(tvec.data64F);
+                    let tr = 0; for (let k = 0; k < 9; k++) tr += Rn[k] * Rold[k];
+                    const dRot = Math.acos(Math.max(-1, Math.min(1, (tr - 1) / 2))) / DEG;
+                    close = dRot < 8 && Math.hypot(tn[0] - told[0], tn[1] - told[1], tn[2] - told[2]) < 0.15 * Math.hypot(...told);
+                }
+                if (r && close && r.pts3d.length >= MIN_INLIERS + 5) {
+                    T.pts2d = r.pts2d; T.pts3d = r.pts3d; T.th = r.th; T.rms = solvePose(true);
+                    stats.reanchors++; T.sinceAnchor = 0; T.how = 'TRACK + re-anchor'; topUp();
+                } else { r0.copyTo(rvec); t0.copyTo(tvec); T.sinceAnchor = REANCHOR_EVERY - 5; }
+                r0.delete(); t0.delete();
+            }
+            if (T.pts3d.length < MIN_TRACKED) return false;
+            if (T.pts3d.length < T.seeded * 0.6) topUp();
+            return true;
+        }
+        // new Shi-Tomasi corners inside the visible label (not near the limb); 3D point = viewing ray x cylinder
+        function topUp() {
+            const g = model.g, R = R33(), t = Array.from(tvec.data64F);
+            const mask = polygonMask(labelPolygons(g, R, t, 0.3, 0.25), 0);
+            for (let i = 0; i < T.pts2d.length; i += 2) cv.circle(mask, new cv.Point(T.pts2d[i], T.pts2d[i + 1]), 6, new cv.Scalar(0), -1);
+            const corners = new cv.Mat(), want = MAX_TRACK - T.pts3d.length;
+            if (want > 10) cv.goodFeaturesToTrack(gray, corners, want, 0.01, 7, mask, 3);
+            for (let i = 0; i < corners.rows; i++) {
+                const u = corners.data32F[2 * i], v = corners.data32F[2 * i + 1], hit = rayCast(g, R, t, u, v, 0.2);
+                if (hit) { T.pts2d.push(u, v); T.pts3d.push(hit.P); T.th.push(hit.th); }
+            }
+            T.seeded = T.pts3d.length;
+            mask.delete(); corners.delete();
+        }
+
+        // ---------- 4. Kalman filter (constant velocity; position + quaternion) ----------
+        class Kalman1D {
+            constructor(q, r) { this.q = q; this.r = r; this.x = null; }
+            predict() {
+                if (!this.x) return;
+                const [p, v] = this.x, P = this.P, q = this.q;
+                this.x = [p + v, v];
+                const a = P[0] + P[1] + P[2] + P[3], b = P[1] + P[3], c = P[2] + P[3], d = P[3];
+                this.P = [a + q / 4, b + q / 2, c + q / 2, d + q];
+            }
+            update(z) {
+                if (!this.x) { this.x = [z, 0]; this.P = [this.r, 0, 0, 10 * this.r]; return; }
+                const P = this.P, s = P[0] + this.r, k0 = P[0] / s, k1 = P[2] / s, y = z - this.x[0];
+                this.x = [this.x[0] + k0 * y, this.x[1] + k1 * y];
+                this.P = [(1 - k0) * P[0], (1 - k0) * P[1], P[2] - k1 * P[0], P[3] - k1 * P[1]];
+            }
+        }
+        function rotToQuat(R) {
+            const tr = R[0] + R[4] + R[8];
+            if (tr > 0) { const s = 2 * Math.sqrt(tr + 1); return [s / 4, (R[7] - R[5]) / s, (R[2] - R[6]) / s, (R[3] - R[1]) / s]; }
+            if (R[0] > R[4] && R[0] > R[8]) { const s = 2 * Math.sqrt(1 + R[0] - R[4] - R[8]); return [(R[7] - R[5]) / s, s / 4, (R[1] + R[3]) / s, (R[2] + R[6]) / s]; }
+            if (R[4] > R[8]) { const s = 2 * Math.sqrt(1 + R[4] - R[0] - R[8]); return [(R[2] - R[6]) / s, (R[1] + R[3]) / s, s / 4, (R[5] + R[7]) / s]; }
+            const s = 2 * Math.sqrt(1 + R[8] - R[0] - R[4]); return [(R[3] - R[1]) / s, (R[2] + R[6]) / s, (R[5] + R[7]) / s, s / 4];
+        }
+        function quatToRot(q) {
+            const n = Math.hypot(...q), [w, x, y, z] = q.map(v => v / n);
+            return [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y), 2 * (x * y + w * z), 1 - 2 * (x * x + z * z),
+                2 * (y * z - w * x), 2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)];
+        }
+        const kalman = {
+            // measurement noise (std): 0.5 cm, ~1.5 degrees; process noise (random acceleration per frame): 0.1 cm, ~0.4 degrees
+            f: [], missed: 0,
+            reset() {
+                this.f = [0, 1, 2].map(() => new Kalman1D(0.1 ** 2, 0.5 ** 2)).concat([0, 1, 2, 3].map(() => new Kalman1D(0.0035 ** 2, 0.013 ** 2)));
+                this.missed = 0;
+            },
+            step(R, t) {
+                this.f.forEach(k => k.predict());
+                if (R) {
+                    let q = rotToQuat(R);
+                    if (this.f[3].x) {                            // q and -q are the same rotation: stay in one hemisphere
+                        const d = q.reduce((s, v, i) => s + v * this.f[3 + i].x[0], 0);
+                        if (d < 0) q = q.map(v => -v);
+                    }
+                    t.concat(q).forEach((z, i) => this.f[i].update(z));
+                    this.missed = 0;
+                } else this.missed++;
+                if (!this.f[0].x || this.missed > 8) { if (this.missed > 8) this.reset(); return null; }
+                const s = this.f.map(k => k.x[0]);
+                return { R: quatToRot(s.slice(3)), t: s.slice(0, 3), predicted: this.missed > 0 };
+            },
+        };
+
+        // ---------- 5. drawing ----------
+        // polyline of 3D points, solid where vis(i) is true, dashed and faint where it is false
+        function strokeVis(ctx, R, t, pts, vis, color, width) {
+            const p = pts.map(P => project(R, t, P));
+            for (const on of [false, true]) {
+                ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = on ? width : 1; ctx.globalAlpha = on ? 1 : 0.45;
+                if (!on) ctx.setLineDash([4, 4]);
+                ctx.beginPath();
+                for (let i = 1; i < p.length; i++) {
+                    if (p[i][2] <= 0 || p[i - 1][2] <= 0 || vis[i] !== on || vis[i - 1] !== on) continue;
+                    ctx.moveTo(p[i - 1][0], p[i - 1][1]); ctx.lineTo(p[i][0], p[i][1]);
+                }
+                ctx.stroke(); ctx.restore();
+            }
+        }
+        function drawCylinder(ctx, R, t, dashedPose) {
+            const g = model.g, C = cameraCentre(R, t), N = 72;
+            const ring = (y, alwaysVis) => {
+                const pts = [], vis = [];
+                for (let k = 0; k <= N; k++) { const th = 2 * Math.PI * k / N; pts.push(surf(g, th, y)); vis.push(alwaysVis || facing(g, C, th, y) > 0); }
+                return [pts, vis];
+            };
+            const wire = dashedPose ? 'rgba(179,229,252,0.5)' : 'rgba(179,229,252,0.85)';
+            if ($('showWire').checked) {
+                strokeVis(ctx, R, t, ...ring(g.top, C[1] < g.top), wire, 1.5);       // the lid rim is visible from above
+                strokeVis(ctx, R, t, ...ring(g.bottom, false), wire, 1.5);
+                for (let k = 0; k < 12; k++) {
+                    const th = 2 * Math.PI * k / 12, v = facing(g, C, th, 0) > 0;
+                    strokeVis(ctx, R, t, [surf(g, th, g.top), surf(g, th, g.bottom)], [v, v], wire, 1);
+                }
+            }
+            // the label outline on the curved surface
+            const pts = [], vis = [], M = 60;
+            const add = (th, y) => { pts.push(surf(g, th, y)); vis.push(facing(g, C, th, y) > 0); };
+            for (let k = 0; k <= M; k++) add(g.th0 + (g.th1 - g.th0) * k / M, -g.h / 2);
+            for (let k = 0; k <= 8; k++) add(g.th1, -g.h / 2 + g.h * k / 8);
+            for (let k = M; k >= 0; k--) add(g.th0 + (g.th1 - g.th0) * k / M, g.h / 2);
+            for (let k = 8; k >= 0; k--) add(g.th0, -g.h / 2 + g.h * k / 8);
+            strokeVis(ctx, R, t, pts, vis, dashedPose ? 'rgba(0,230,118,0.6)' : '#00e676', 2.5);
+            // axes on the lid centre: x, up (-y), towards the label centre (-z)
+            const o = [0, g.top, 0], L = 1.2 * g.r, po = project(R, t, o);
+            for (const [d, c] of [[[L, 0, 0], '#ff1744'], [[0, -L, 0], '#d500f9'], [[0, 0, -L], '#2979ff']]) {
+                const q = project(R, t, [o[0] + d[0], o[1] + d[1], o[2] + d[2]]);
+                ctx.strokeStyle = c; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(po[0], po[1]); ctx.lineTo(q[0], q[1]); ctx.stroke();
+            }
+        }
+        // is the 3D point Q (outside the can) hidden from the camera C by the can?
+        function occluded(g, C, Q) {
+            const d = [Q[0] - C[0], Q[1] - C[1], Q[2] - C[2]];
+            const a = d[0] * d[0] + d[2] * d[2], b = 2 * (C[0] * d[0] + C[2] * d[2]), c = C[0] * C[0] + C[2] * C[2] - g.r * g.r, disc = b * b - 4 * a * c;
+            if (disc <= 0) return false;
+            const s = (-b - Math.sqrt(disc)) / (2 * a), y = C[1] + s * d[1];
+            return s > 0 && s < 1 && y >= g.top && y <= g.bottom;
+        }
+        // AR content: a solid box sticking out of the label centre, defined in the can's own coordinates (cm) and drawn
+        // with the estimated pose every frame. If the pose is right it stays glued to the label as the can turns. Faces
+        // turned away from the camera or hidden behind the can are not filled, so their edges show dashed. The outer
+        // face (blue) points the same way as the label centre (-z).
+        const TEXT = ' OPENCV.JS  ·  CURVED IMAGE TRACKING  · ';
+        const BOX_FACES = [   // vertex indices, outward normal, colour (the inner face touches the can and is never seen)
+            [[4, 5, 6, 7], [0, 0, -1], [41, 121, 255]],    // outer face, same direction as the label centre
+            [[0, 1, 5, 4], [0, -1, 0], [255, 202, 40]],    // top (up = -y)
+            [[3, 2, 6, 7], [0, 1, 0], [255, 145, 0]],      // bottom
+            [[0, 3, 7, 4], [-1, 0, 0], [255, 171, 64]],    // left
+            [[1, 2, 6, 5], [1, 0, 0], [255, 171, 64]]];    // right
+        const BOX_EDGES = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]];
+        function boxVertices(g) {
+            const a = 0.1 * g.w, zi = -0.97 * g.r, zo = -g.r - 2 * a;          // half side; inner face slightly inside the can
+            return [[-a, -a, zi], [a, -a, zi], [a, a, zi], [-a, a, zi], [-a, -a, zo], [a, -a, zo], [a, a, zo], [-a, a, zo]];
+        }
+        function drawBox(ctx, R, t) {
+            const g = model.g, C = cameraCentre(R, t), V = boxVertices(g);
+            const p = V.map(P => project(R, t, P));
+            if (p.some(q => q[2] <= 0)) return;
+            const seen = BOX_FACES.map(([idx, n]) => {
+                const c = idx.reduce((s, i) => s.map((v, k) => v + V[i][k] / 4), [0, 0, 0]);
+                const d = [C[0] - c[0], C[1] - c[1], C[2] - c[2]], cos = (n[0] * d[0] + n[1] * d[1] + n[2] * d[2]) / Math.hypot(...d);
+                return cos > 0 && !occluded(g, C, c) ? cos : 0;                // facing the camera and not behind the can
+            });
+            // 1. hidden edges, dashed: an edge is visible if one of its faces is
+            const edgeSeen = e => BOX_FACES.some(([idx], f) => seen[f] > 0 && e.every(i => idx.includes(i)));
+            ctx.save(); ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+            ctx.beginPath();
+            for (const e of BOX_EDGES) if (!edgeSeen(e)) { ctx.moveTo(p[e[0]][0], p[e[0]][1]); ctx.lineTo(p[e[1]][0], p[e[1]][1]); }
+            ctx.stroke(); ctx.restore();
+            // 2. visible faces, shaded by how directly they face the camera (a convex box: visible faces never overlap)
+            ctx.save(); ctx.lineJoin = 'round';
+            BOX_FACES.forEach(([idx, , col], f) => {
+                if (seen[f] <= 0) return;
+                const k = 0.55 + 0.45 * seen[f];
+                ctx.fillStyle = `rgba(${col.map(v => Math.round(v * k)).join(',')},0.9)`;
+                ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;
+                ctx.beginPath(); idx.forEach((i, j) => j ? ctx.lineTo(p[i][0], p[i][1]) : ctx.moveTo(p[i][0], p[i][1]));
+                ctx.closePath(); ctx.fill(); ctx.stroke();
+            });
+            ctx.restore();
+        }
+        function drawAR(ctx, R, t, time) {
+            const g = model.g, C = cameraCentre(R, t);
+            drawBox(ctx, R, t);
+            // text wrapped around the can: each glyph is drawn with the affine map of the surface at its position
+            const band = (g.top - g.h / 2) / 2, size = 0.5 * (-g.h / 2 - g.top);   // centre of the band above the label, glyph height
+            ctx.save(); ctx.font = 'bold 100px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            const step = 0.62 * size / g.r, offset = -time * 0.35;
+            for (let i = 0; i < Math.floor(2 * Math.PI / step); i++) {
+                const ch = TEXT[i % TEXT.length]; if (ch === ' ') continue;
+                const th = offset + i * step, f = facing(g, C, th, band); if (f < 0.15) continue;
+                const P = surf(g, th, band), e = 0.01;
+                const a = project(R, t, P), bu = project(R, t, surf(g, th + e / g.r, band)), bv = project(R, t, [P[0], P[1] + e, P[2]]);
+                const k = size / 100 / e;   // 100 font px = size cm
+                ctx.setTransform((bu[0] - a[0]) * k, (bu[1] - a[1]) * k, (bv[0] - a[0]) * k, (bv[1] - a[1]) * k, a[0], a[1]);
+                ctx.globalAlpha = Math.min(1, (f - 0.15) * 4);
+                ctx.fillStyle = '#ffffff'; ctx.fillText(ch, 0, 0);
+            }
+            ctx.restore();
+        }
+        // reference label: model keypoints (once) + points tracked now
+        let refBase = null;
+        function drawRef() {
+            const c = $('ref'), ctx = c.getContext('2d'), g = model.g, s = c.width / g.w;
+            if (!refBase) {
+                refBase = document.createElement('canvas'); refBase.width = c.width; refBase.height = c.height;
+                const b = refBase.getContext('2d'); b.drawImage(labelImg, 0, 0, c.width, c.height);
+                b.fillStyle = 'rgba(255,214,0,0.7)';
+                for (const [u, v] of model.uv) b.fillRect(u * s - 1, v * s - 1, 2, 2);
+            }
+            ctx.drawImage(refBase, 0, 0);
+            ctx.fillStyle = '#00e676';
+            for (let i = 0; i < T.pts3d.length; i++) {
+                const u = T.th[i] * g.r + g.w / 2, v = T.pts3d[i][1] + g.h / 2;
+                ctx.fillRect(u * s - 2, v * s - 2, 4, 4);
+            }
+        }
+        // unwrap: label grid at 20 px per cm -> image positions (cv.projectPoints) -> cv.remap
+        let unwrapOut = null, unwrapMap = null, unwrapEmpty = null, rvecShow = null;
+        function buildUnwrapGrid(m) {
+            const g = m.g, uw = Math.round(g.w * 20), uh = Math.round(g.h * 20), arr = new Float64Array(uw * uh * 3);
+            for (let y = 0; y < uh; y++) for (let x = 0; x < uw; x++) {
+                const P = labelPoint(g, (x + 0.5) / 20, (y + 0.5) / 20), i = 3 * (y * uw + x);
+                arr[i] = P[0]; arr[i + 1] = P[1]; arr[i + 2] = P[2];
+            }
+            if (m.grid) m.grid.delete();
+            m.grid = cv.matFromArray(uw * uh, 1, cv.CV_64FC3, Array.from(arr)); m.uw = uw; m.uh = uh;
+        }
+        function drawUnwrap(pose) {
+            const g = model.g, uw = model.uw, uh = model.uh, canvas = $('unwrap');
+            if (canvas.width !== uw || canvas.height !== uh) { canvas.width = uw; canvas.height = uh; }
+            if (!pose) { const ctx = canvas.getContext('2d'); ctx.fillStyle = '#444'; ctx.fillRect(0, 0, uw, uh); return; }
+            if (!unwrapOut) { unwrapOut = new cv.Mat(); unwrapEmpty = new cv.Mat(); rvecShow = new cv.Mat(); }
+            if (!unwrapMap || unwrapMap.rows !== uh || unwrapMap.cols !== uw) { if (unwrapMap) unwrapMap.delete(); unwrapMap = new cv.Mat(uh, uw, cv.CV_32FC2); }
+            const Rm = cv.matFromArray(3, 3, cv.CV_64F, pose.R), tm = cv.matFromArray(3, 1, cv.CV_64F, pose.t), out = new cv.Mat();
+            cv.Rodrigues(Rm, rvecShow);
+            cv.projectPoints(model.grid, rvecShow, tm, K, distCoeffs, out);
+            const C = cameraCentre(pose.R, pose.t), src = out.data64F, dst = unwrapMap.data32F;
+            const colVis = []; for (let x = 0; x < uw; x++) colVis.push(facing(g, C, ((x + 0.5) / 20 - g.w / 2) / g.r, 0) > 0.02);
+            for (let y = 0, i = 0; y < uh; y++) for (let x = 0; x < uw; x++, i += 2) {
+                if (colVis[x]) { dst[i] = src[i]; dst[i + 1] = src[i + 1]; } else { dst[i] = -100; dst[i + 1] = -100; }
+            }
+            cv.remap(frameRgba, unwrapOut, unwrapMap, unwrapEmpty, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(68, 68, 68, 255));
+            cv.imshow(canvas, unwrapOut);
+            [Rm, tm, out].forEach(m => m.delete());
+        }
+
+        // ---------- ground truth (synthetic video) ----------
+        function gtErrors(i, pose) {
+            if (!gt || !gt.frames[i] || !pose) return null;
+            const f = gt.frames[i], Rg = rodrigues(f.rvec), tg = f.tvec, R = pose.R, g = model.g;
+            let tr = 0; for (let k = 0; k < 9; k++) tr += R[k] * Rg[k];
+            const rot = Math.acos(Math.max(-1, Math.min(1, (tr - 1) / 2))) / DEG;
+            const pos = 10 * Math.hypot(pose.t[0] - tg[0], pose.t[1] - tg[1], pose.t[2] - tg[2]);
+            // mean pixel distance of a 25 x 5 grid of label points that face the true camera
+            const Cg = cameraCentre(Rg, tg), d = [];
+            for (let a = 0; a < 25; a++) for (let b = 0; b < 5; b++) {
+                const th = g.th0 + (g.th1 - g.th0) * (a + 0.5) / 25, y = -g.h / 2 + g.h * (b + 0.5) / 5;
+                if (facing(g, Cg, th, y) < 0.1) continue;
+                const P = surf(g, th, y), p = project(R, pose.t, P), q = project(Rg, tg, P);
+                d.push(Math.hypot(p[0] - q[0], p[1] - q[1]));
+            }
+            return { rot, pos, px: mean(d) };
+        }
+
+        // ---------- sources ----------
+        const grabCanvas = document.createElement('canvas'); grabCanvas.width = W; grabCanvas.height = H;
+        const grabCtx = grabCanvas.getContext('2d', { willReadFrequently: true });
+        let video = null, camStream = null, camVideo = null, source = null, frameIndex = -1, running = false, imageData = null, playSession = 0;
+        async function openVideo() {
+            if (video) return;
+            video = document.createElement('video');
+            video.muted = true; video.playsInline = true; video.preload = 'auto'; video.src = VIDEO_URL;
+            await new Promise((ok, fail) => { video.onloadeddata = ok; video.onerror = () => fail(new Error('cannot load ' + VIDEO_URL)); });
+        }
+        function grab(el, sw, sh) {                       // cover-fit the frame into 640x480 and copy it into frameRgba
+            const s = Math.max(W / sw, H / sh);
+            grabCtx.drawImage(el, (W - sw * s) / 2, (H - sh * s) / 2, sw * s, sh * s);
+            imageData = grabCtx.getImageData(0, 0, W, H);
+            frameRgba.data.set(imageData.data);
+        }
+        // geometry from the preset / inputs; the synthetic video always uses the can
+        const models = new Map();
+        function setGeometry(r, w) {
+            const key = r.toFixed(3) + '/' + w.toFixed(3);
+            if (!models.has(key)) models.set(key, buildModel(makeGeo(r, w)));
+            const m = models.get(key);
+            if (m !== model) { model = m; refBase = null; resetTracker(); }
+        }
+        function applyPreset() {
+            const p = PRESETS[$('preset').value];
+            if (p) { $('radius').value = p.r; $('printW').value = p.w; $('dlLabel').href = p.pdf; $('dlLabel').textContent = `Download printable label (${$('preset').value}, PDF)`; }
+            else { $('dlLabel').href = LABEL_URL; $('dlLabel').textContent = 'Download label image (scale it to your print width)'; }
+        }
+        function useInputs() { setGeometry(Math.max(1, +$('radius').value), Math.max(3, +$('printW').value)); }
+
+        async function startVideo() {
+            await openVideo();
+            if (source === 'camera' || camCalib) { camCalib = null; $('calibNote').hidden = true; }
+            $('fov').value = 60; updateIntrinsics();
+            setGeometry(gt.radius_cm, gt.label_width_cm);
+            source = 'video'; running = true; resetTracker(); frameIndex = -1;
+            video.currentTime = 0;
+            const session = ++playSession;
+            // process the newest presented frame (requestVideoFrameCallback; a timer as fallback). A slow frame (a
+            // detection) does not stop the video: frames that arrive meanwhile are skipped.
+            const onFrame = (now, meta) => {
+                if (!running || source !== 'video' || session !== playSession) return;
+                const i = Math.min(VIDEO_FRAMES - 1, Math.floor((meta ? meta.mediaTime : video.currentTime) * VIDEO_FPS + 0.01));
+                if (i !== frameIndex) {
+                    if (i < frameIndex) resetTracker();          // the clip started again
+                    frameIndex = i; grab(video, video.videoWidth, video.videoHeight); processFrame();
+                }
+                if (video.ended) { video.currentTime = 0; video.play(); }
+            };
+            const rvfc = (now, meta) => { onFrame(now, meta); if (running && session === playSession) video.requestVideoFrameCallback(rvfc); };
+            const timer = () => { onFrame(0, null); if (running && session === playSession) setTimeout(timer, 30); };
+            await video.play().catch(() => { });
+            if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(rvfc);
+            timer();
+            return true;
+        }
+        function stopAll() {
+            running = false;
+            if (video) video.pause();
+            if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
+            $('btnVideo').textContent = 'Play synthetic video'; $('btnCam').textContent = 'Start camera';
+        }
+        async function startCamera() {
+            try {
+                camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: W }, height: { ideal: H } }, audio: false });
+            } catch (e) { $('info').textContent = 'Camera not available: ' + e.message; return false; }
+            camVideo = document.createElement('video'); camVideo.playsInline = true; camVideo.muted = true; camVideo.srcObject = camStream;
+            await camVideo.play();
+            camCalib = window.OpenCVCalibration ? window.OpenCVCalibration.load(W, H, camVideo.videoWidth, camVideo.videoHeight) : null;
+            updateIntrinsics();
+            if (window.OpenCVCalibration) { $('calibNote').innerHTML = window.OpenCVCalibration.note(camCalib); $('calibNote').hidden = false; }
+            useInputs();
+            source = 'camera'; running = true; resetTracker();
+            const loop = () => { if (!running || source !== 'camera') return; grab(camVideo, camVideo.videoWidth, camVideo.videoHeight); processFrame(); requestAnimationFrame(loop); };
+            requestAnimationFrame(loop);
+            return true;
+        }
+        // Test hook: seek frame i of the synthetic video and process it (a jump other than +1 frame restarts the tracker)
+        window.__videoFrame = async i => {
+            await openVideo();
+            if (source !== 'video') { stopAll(); camCalib = null; $('calibNote').hidden = true; $('fov').value = 60; updateIntrinsics(); setGeometry(gt.radius_cm, gt.label_width_cm); }
+            running = false; video.pause(); source = 'video';
+            if (i !== frameIndex + 1) resetTracker();
+            await new Promise((ok, fail) => {
+                const to = setTimeout(() => fail(new Error('seek timeout at frame ' + i)), 5000);
+                video.onseeked = () => { clearTimeout(to); ok(); };
+                video.currentTime = (i + 0.5) / VIDEO_FPS;
+            });
+            frameIndex = i;
+            grab(video, video.videoWidth, video.videoHeight);
+            return processFrame();
+        };
+
+        // ---------- one frame ----------
+        const stats = { frames: 0, posed: 0, detects: 0, reanchors: 0, anchorTries: 0, msTrack: [], msDetect: [], msDraw: [], err: [], errShown: [], log: [] };
+        function processFrame() {
+            const t0 = performance.now();
+            cv.cvtColor(frameRgba, gray, cv.COLOR_RGBA2GRAY);
+            let ok = false, msT = null, msD = null;
+            if (T.mode === 'TRACK' && prevGray.rows) { ok = track(); msT = performance.now() - t0; }
+            if (!ok) { const t1 = performance.now(); ok = detect(); msD = performance.now() - t1; }
+            T.mode = ok ? 'TRACK' : 'DETECT';
+            if (!ok) { T.pts2d = []; T.pts3d = []; T.th = []; }
+            const ms = performance.now() - t0;
+            gray.copyTo(prevGray);
+            if (msT !== null && msD === null) stats.msTrack.push(msT);
+            if (msD !== null) stats.msDetect.push(msD);
+
+            const raw = ok ? { R: R33(), t: Array.from(tvec.data64F) } : null;
+            const filt = kalman.step(raw && raw.R, raw && raw.t);
+            const shown = $('kalman').checked ? filt : raw;
+
+            const td = performance.now(), ctx = $('view').getContext('2d');
+            ctx.putImageData(imageData, 0, 0);
+            const time = source === 'video' ? frameIndex / VIDEO_FPS : performance.now() / 1000;
+            if (shown) {
+                drawCylinder(ctx, shown.R, shown.t, shown.predicted);
+            }
+            if (ok && $('showPts').checked) {
+                ctx.fillStyle = '#ffd600';
+                for (let i = 0; i < T.pts2d.length; i += 2) ctx.fillRect(T.pts2d[i] - 1.5, T.pts2d[i + 1] - 1.5, 3, 3);
+            }
+            if (shown && $('showAR').checked) drawAR(ctx, shown.R, shown.t, time);   // last: the box stands in front of the label
+            drawUnwrap(shown); drawRef();
+            const msDraw = performance.now() - td; stats.msDraw.push(msDraw);
+
+            stats.frames++; if (ok) stats.posed++;
+            const mode = ok ? T.how : (filt ? 'LOST (Kalman prediction)' : 'LOST');
+            const e = source === 'video' ? gtErrors(frameIndex, raw) : null, es = source === 'video' ? gtErrors(frameIndex, shown) : null;
+            if (e) stats.err.push(e); if (es) stats.errShown.push(es);
+            const rec = { frame: source === 'video' ? frameIndex : stats.frames, mode, points: T.pts3d.length, matches: T.matches,
+                rms: ok ? +T.rms.toFixed(2) : null, ms: +ms.toFixed(1), msTrack: msT, msDetect: msD, err: e, errShown: es };
+            if (source === 'video') stats.log[frameIndex] = rec;
+            let text = (source === 'video' ? `frame ${frameIndex}   ` : '') + `mode ${mode}   ${ms.toFixed(1)} ms (+${msDraw.toFixed(1)} ms drawing/unwrap)` +
+                (ok ? `\npoints ${T.pts3d.length}   reprojection RMS ${T.rms.toFixed(2)} px   distance ${Math.hypot(...raw.t).toFixed(1)} cm` : '\nsearching for the label…');
+            if (e) text += `\nvs ground truth (raw pose): rotation ${e.rot.toFixed(2)}°   position ${e.pos.toFixed(1)} mm   label points ${e.px.toFixed(2)} px` +
+                (+$('fov').value !== 60 ? '   (the synthetic camera is 60°)' : '');
+            text += `\nframes ${stats.frames}, with pose ${stats.posed}, detections run ${stats.detects}, re-anchors ${stats.reanchors}` +
+                `   ·   median ms: track ${median(stats.msTrack).toFixed(1) || '–'}, detect ${median(stats.msDetect).toFixed(1) || '–'}`;
+            $('info').textContent = text;
+            window.__debug = rec;
+            return rec;
+        }
+        window.__stats = stats;
+        window.__resetStats = () => { Object.assign(stats, { frames: 0, posed: 0, detects: 0, reanchors: 0, anchorTries: 0, msTrack: [], msDetect: [], msDraw: [], err: [], errShown: [], log: [] }); };
+        // summary of the current statistics (used to fill the results table)
+        window.__summary = () => {
+            const s = stats, q = (a, k) => a.map(x => x[k]);
+            return { frames: s.frames, posed: s.posed, detects: s.detects, reanchors: s.reanchors, anchorTries: s.anchorTries,
+                rotMean: mean(q(s.err, 'rot')), rotMedian: median(q(s.err, 'rot')), posMean: mean(q(s.err, 'pos')), posMedian: median(q(s.err, 'pos')),
+                pxMean: mean(q(s.err, 'px')), pxMedian: median(q(s.err, 'px')), pxMax: Math.max(...q(s.err, 'px')),
+                pxShownMean: mean(q(s.errShown, 'px')), rmsMean: mean(s.log.filter(r => r && r.rms !== null).map(r => r.rms)),
+                msTrackMedian: median(s.msTrack), msTrackMean: mean(s.msTrack), msDetectMedian: median(s.msDetect), msDetectMean: mean(s.msDetect),
+                msDrawMedian: median(s.msDraw) };
+        };
+
+        async function init() {
+            $('status').textContent = 'Building the cylinder model…';
+            orb = new cv.ORB(1500);                      // features per camera frame
+            orbAnchor = new cv.ORB(500);                 // re-anchoring: features inside the label outline only
+            orbModel = new cv.ORB(300);                  // features per synthetic view of the label
+            matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
+            frameRgba = new cv.Mat(H, W, cv.CV_8UC4); gray = new cv.Mat(); prevGray = new cv.Mat();
+            rvec = new cv.Mat(3, 1, cv.CV_64F); tvec = new cv.Mat(3, 1, cv.CV_64F);
+            p0 = new cv.Mat(); p1 = new cv.Mat(); pBack = new cv.Mat(); st = new cv.Mat(); stBack = new cv.Mat(); lkErr = new cv.Mat();
+            lkWin = new cv.Size(21, 21); lkCrit = new cv.TermCriteria(cv.TermCriteria_EPS | cv.TermCriteria_COUNT, 20, 0.03);
+            kalman.reset();
+            updateIntrinsics();
+            labelImg = new Image(); labelImg.src = LABEL_URL; await labelImg.decode();
+            const rgba = cv.imread(labelImg); labelGray = new cv.Mat(); cv.cvtColor(rgba, labelGray, cv.COLOR_RGBA2GRAY); rgba.delete();
+            gt = await (await fetch(GT_URL)).json();
+            setGeometry(gt.radius_cm, gt.label_width_cm);
+            $('fov').oninput = updateIntrinsics;
+            $('preset').onchange = () => { applyPreset(); if (source === 'camera') useInputs(); };
+            $('radius').onchange = $('printW').onchange = () => { $('preset').value = 'custom'; applyPreset(); if (source === 'camera') useInputs(); };
+            $('btnVideo').onclick = async () => { const on = running && source === 'video'; stopAll(); if (!on && await startVideo()) $('btnVideo').textContent = 'Stop'; };
+            $('btnCam').onclick = async () => { const on = running && source === 'camera'; stopAll(); if (!on && await startCamera()) $('btnCam').textContent = 'Stop camera'; };
+            $('btnStep').onclick = () => { stopAll(); window.__videoFrame((frameIndex + 1) % VIDEO_FRAMES); };
+            $('btnVideo').disabled = $('btnCam').disabled = $('btnStep').disabled = false;
+            $('status').textContent = `OpenCV.js is ready · model: ${model.pts3d.length} keypoints from ${VIEW_AZ.length * VIEW_SQ.length} wrapped views`;
+            await window.__videoFrame(0);
+        }
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+
+</html>

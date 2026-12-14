@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<!-- Loading OpenCV.js with a <script async> tag, minimal version. Needs balloon_moon.jpg next to this file. -->
+<head><meta charset="utf-8"><title>Loading OpenCV.js (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<p id="status">Loading OpenCV.js...</p>
+<img id="img" src="balloon_moon.jpg"> <canvas id="out"></canvas>
+
+<script>
+// 1. `Module` must exist BEFORE opencv.js runs. Emscripten calls onRuntimeInitialized once the
+//    WebAssembly code is compiled; calling cv.* any earlier throws.
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));   // wait for the image too
+
+    // 2. <img> -> cv.Mat (RGBA, CV_8UC4). cv.imread uses the displayed size: don't CSS-scale the <img>.
+    const mat = cv.imread('img');
+
+    // 3. cv.Mat -> <canvas>
+    cv.imshow('out', mat);
+    document.getElementById('status').textContent =
+        `OpenCV.js is ready. Mat ${mat.cols} x ${mat.rows}, ${mat.channels()} channels`;
+
+    // 4. Mats live in WebAssembly memory: free them when done
+    mat.delete();
+} };
+</script>
+<!-- 5. load the library last, asynchronously, so the page renders while the ~10 MB file downloads -->
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

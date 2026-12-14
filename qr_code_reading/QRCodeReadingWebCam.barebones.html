@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html>
+<!-- QR code reading in video, minimal version. Needs qr_sheet.mp4 next to this file. -->
+<head>
+<meta charset="utf-8">
+<title>QR code reading in video (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    button { padding: 6px 18px; font-size: 15px; cursor: pointer; }
+    canvas { display: block; max-width: 100%; margin-top: 8px; }
+    pre { font-size: 14px; }
+</style>
+</head>
+<body>
+<button id="play" disabled>Play</button>
+<canvas id="out"></canvas>
+<pre id="info"></pre>
+<video id="video" src="qr_sheet.mp4" muted playsinline loop style="display:none"></video>
+<!-- Webcam instead: VIDEO.srcObject = await navigator.mediaDevices.getUserMedia({ video: true }); VIDEO.play(); -->
+
+<script>
+const VIDEO = document.getElementById('video');
+let W, H, src, rgb, detector, points, straight, ctx;
+
+var Module = { onRuntimeInitialized: async () => {
+    await new Promise(r => VIDEO.readyState >= 2 ? r() : (VIDEO.onloadeddata = r));
+    W = VIDEO.videoWidth; H = VIDEO.videoHeight;
+    // 1. create the detector and the Mats ONCE, reuse them every frame
+    src = new cv.Mat(H, W, cv.CV_8UC4); rgb = new cv.Mat(); points = new cv.Mat(); straight = new cv.Mat();
+    detector = new cv.QRCodeDetector();
+    const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    document.getElementById('play').disabled = false;
+} };
+
+function processFrame() {
+    // 2. current video frame -> RGBA Mat -> RGB
+    ctx.drawImage(VIDEO, 0, 0, W, H);
+    src.data.set(ctx.getImageData(0, 0, W, H).data);
+    cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB);
+    // 3. find the finder squares, rectify, decode
+    const text = detector.detectAndDecode(rgb, points, straight);
+    // 4. outline the code: green = decoded, yellow = found but not decoded
+    if (points.rows * points.cols >= 4) {
+        const p = points.data32F, color = text ? [0, 200, 0, 255] : [255, 190, 0, 255];
+        for (let i = 0; i < 4; i++) {
+            const j = (i + 1) % 4;
+            cv.line(src, new cv.Point(p[2 * i], p[2 * i + 1]), new cv.Point(p[2 * j], p[2 * j + 1]), color, 3);
+        }
+    }
+    cv.imshow('out', src);
+    if (text) document.getElementById('info').textContent = 'Decoded: ' + text;
+    if (!VIDEO.paused) requestAnimationFrame(processFrame);
+}
+
+document.getElementById('play').onclick = () => {
+    if (VIDEO.paused) { VIDEO.play(); requestAnimationFrame(processFrame); document.getElementById('play').textContent = 'Stop'; }
+    else { VIDEO.pause(); document.getElementById('play').textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

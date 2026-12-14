@@ -1,343 +1,253 @@
 <!DOCTYPE html>
-<html lang="en-us">
+<html lang="en">
+
 <head>
-  <meta charset="utf-8" />
-  <title>BubbleSheet (auto-grading) in OpenCV.js</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Bubble sheet grading · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 460px; }
+        .row figure img, .row figure canvas { width: 100%; }
+        table { border-collapse: collapse; background: var(--surface); border: 1px solid var(--outline); border-radius: 12px; overflow: hidden; font-size: 14px; }
+        th, td { padding: 6px 14px; text-align: center; border-bottom: 1px solid var(--outline); }
+        th { color: var(--on-surface-variant); font-weight: 500; background: var(--surface-container); }
+        tr:last-child td { border-bottom: 0; }
+    </style>
 </head>
+
 <body>
-  <div class="container">
-    <button type="button" id="gradeButton" class="btn btn-primary">
-      GRADE
-    </button>
-    <div>
-      <table id="answerTable" style="font-size:20px; padding: 20px 0px; display: none;">
-        <thead>
-          <tr>
-            <th>Question</th>
-            <th>Letter</th>
-            <th>Position</th>
-          </tr>
-        </thead>
-        <tbody></tbody>
-      </table>
-      <canvas id="canvasOutput"></canvas>
+    <h1>Bubble sheet (OMR) grading</h1>
+    <p class="lead">Optical mark recognition: find the sheet's outline and flatten it with a perspective transform,
+        binarise it with Otsu's threshold, find the round bubbles among the contours, group them five per question,
+        and pick the bubble with the most filled pixels as the answer.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <button id="gradeButton" disabled>Grade</button>
+        <label>Sheet
+            <select id="sample">
+                <option value="sheet1.jpg">Student 1</option>
+                <option value="sheet2.jpg">Student 2</option>
+                <option value="sheet3.jpg">Student 3</option>
+                <option value="sheet4.jpg">Student 4</option>
+                <option value="sheet5.jpg">Student 5</option>
+            </select>
+        </label>
+        <label>Your photo <input type="file" id="file" accept="image/*"></label>
     </div>
-    <canvas id="canvasInput"></canvas>
-  </div>
+    <div class="row">
+        <figure><canvas id="canvasInput"></canvas><figcaption>Input sheet</figcaption></figure>
+        <figure><canvas id="canvasOutput"></canvas><figcaption>Bubbles (blue), questions (yellow box), marked answer: green = matches the key, red = wrong</figcaption></figure>
+        <table id="answerTable" hidden>
+            <thead><tr><th>Question</th><th>Marked</th><th>Key</th><th>Result</th></tr></thead>
+            <tbody></tbody>
+        </table>
+    </div>
+    <pre id="info"></pre>
+    <p class="lead" style="font-size: 0.85em">Sample sheets: generated for this example (drawn sheet, pencil-like marks,
+        perspective, shadow, lighting and noise added by a script). Answer key: C, A, D, E, B.</p>
 
-  <script src="https://docs.opencv.org/4.8.0/opencv.js"></script>
-  <script>
-    let inputCanvas = document.getElementById("canvasInput");
-    function loadImageToCanvas() {
-      let ctx = inputCanvas.getContext("2d");
-      let img = new Image();
-      img.crossOrigin = "anonymous";
-      img.onload = function () {
-        inputCanvas.width = img.width;
-        inputCanvas.height = img.height;
-        ctx.drawImage(img, 0, 0, img.width, img.height);
-      };
-      img.src = "main.png";
-    }
-    loadImageToCanvas();
+    <script>
+        const $ = id => document.getElementById(id);
+        const OPTIONS = ['A', 'B', 'C', 'D', 'E'];
+        const ANSWER_KEY = ['C', 'A', 'D', 'E', 'B'];   // correct letter for questions 1..5
+        const white = [255, 255, 255, 255], red = [255, 0, 0, 255], green = [0, 255, 0, 255],
+            blue = [0, 0, 255, 255], yellow = [235, 229, 52, 255];
 
-    const white = new cv.Scalar(255, 255, 255);
-    const red = new cv.Scalar(255, 0, 0);
-    const green = new cv.Scalar(0, 255, 0);
-    const blue = new cv.Scalar(0, 0, 255);
-    const yellow = new cv.Scalar(235, 229, 52);
-    const black = new cv.Scalar(0, 0, 0);
-
-    document.getElementById("gradeButton").onclick = function () {
-      let rawSrc = cv.imread("canvasInput");
-      cv.imshow("canvasOutput", rawSrc);
-
-      let srcMat = prepImage(rawSrc.clone());
-      let warped = fourPointTransform(srcMat);
-      let blackOrWhite = applyOtsuThresh(warped);
-      let [circleMat, answers] = detectCircles(blackOrWhite);
-      printAnswersToTable(answers);
-
-      cv.imshow("canvasOutput", circleMat);
-    };
-
-    const printAnswersToTable = (answers, options = ["A", "B", "C", "D", "E"]) => {
-      const table = document.getElementById("answerTable");
-      table.style.display = "block";
-      const tbody = table.querySelector("tbody");
-      while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
-      for (let answer of answers) {
-        let row = tbody.insertRow(answer.q - 1);
-        let cell1 = row.insertCell(0);
-        let cell2 = row.insertCell(1);
-        let cell3 = row.insertCell(2);
-        cell1.textContent = answer.q;
-        cell2.textContent = options[answer.answerPosition];
-        cell3.textContent = answer.answerPosition;
-      }
-      table.classList.remove("table--hidden");
-    };
-
-    const prepImage = (srcMat) => {
-      cv.cvtColor(srcMat, srcMat, cv.COLOR_RGBA2GRAY);
-      let ksize = new cv.Size(3, 3);
-      cv.GaussianBlur(srcMat, srcMat, ksize, 0, 0, cv.BORDER_DEFAULT);
-      cv.Canny(srcMat, srcMat, 75, 200, 3, false);
-      return srcMat;
-    };
-
-    const fourPointTransform = (srcMat) => {
-      let contMat = srcMat.clone();
-      let contours = new cv.MatVector();
-      let hierarchy = new cv.Mat();
-      cv.findContours(
-        contMat,
-        contours,
-        hierarchy,
-        cv.RETR_LIST,
-        cv.CHAIN_APPROX_SIMPLE
-      );
-      let sortableContours = [];
-      for (let i = 0; i < contours.size(); i++) {
-        let cnt = contours.get(i);
-        let area = cv.contourArea(cnt, false);
-        let perim = cv.arcLength(cnt, false);
-        sortableContours.push({ areaSize: area, perimiterSize: perim, contour: cnt });
-      }
-      sortableContours = sortableContours
-        .sort((item1, item2) => item1.areaSize > item2.areaSize ? -1 : item1.areaSize < item2.areaSize ? 1 : 0)
-        .slice(0, 5);
-      let approx = new cv.Mat();
-      cv.approxPolyDP(
-        sortableContours[0].contour,
-        approx,
-        0.05 * sortableContours[0].perimiterSize,
-        true
-      );
-      if (approx.rows == 4) {
-        foundContour = approx;
-      } else {
-        throw "No 4 - corner large contour! Aborting";
-      }
-      let corner1 = new cv.Point(foundContour.data32S[0], foundContour.data32S[1]);
-      let corner2 = new cv.Point(foundContour.data32S[2], foundContour.data32S[3]);
-      let corner3 = new cv.Point(foundContour.data32S[4], foundContour.data32S[5]);
-      let corner4 = new cv.Point(foundContour.data32S[6], foundContour.data32S[7]);
-      let cornerArray = [
-        { corner: corner1 },
-        { corner: corner2 },
-        { corner: corner3 },
-        { corner: corner4 },
-      ];
-      cornerArray
-        .sort((item1, item2) => (item1.corner.y < item2.corner.y ? -1 : item1.corner.y > item2.corner.y ? 1 : 0))
-        .slice(0, 5);
-      let tl = cornerArray[0].corner.x < cornerArray[1].corner.x ? cornerArray[0] : cornerArray[1];
-      let tr = cornerArray[0].corner.x > cornerArray[1].corner.x ? cornerArray[0] : cornerArray[1];
-      let bl = cornerArray[2].corner.x < cornerArray[3].corner.x ? cornerArray[2] : cornerArray[3];
-      let br = cornerArray[2].corner.x > cornerArray[3].corner.x ? cornerArray[2] : cornerArray[3];
-      let widthBottom = Math.hypot(br.corner.x - bl.corner.x, br.corner.y - bl.corner.y);
-      let widthTop = Math.hypot(tr.corner.x - tl.corner.x, tr.corner.y - tl.corner.y);
-      let outputWidth = Math.max(widthBottom, widthTop);
-      let heightRight = Math.hypot(tr.corner.x - br.corner.x, tr.corner.y - br.corner.y);
-      let heightLeft = Math.hypot(tl.corner.x - bl.corner.x, tr.corner.y - bl.corner.y);
-      let outputHeight = Math.max(heightRight, heightLeft);
-      let finalDestCoords = cv.matFromArray(4, 1, cv.CV_32FC2, [
-        0,
-        0,
-        outputWidth - 1,
-        0,
-        outputWidth - 1,
-        outputHeight - 1,
-        0,
-        outputHeight - 1,
-      ]);
-      let srcCoords = cv.matFromArray(4, 1, cv.CV_32FC2, [
-        tl.corner.x,
-        tl.corner.y,
-        tr.corner.x,
-        tr.corner.y,
-        br.corner.x,
-        br.corner.y,
-        bl.corner.x,
-        bl.corner.y,
-      ]);
-      let dsize = new cv.Size(outputWidth, outputHeight);
-      let M = cv.getPerspectiveTransform(srcCoords, finalDestCoords);
-      cv.warpPerspective(
-        contMat,
-        contMat,
-        M,
-        dsize,
-        cv.INTER_LINEAR,
-        cv.BORDER_CONSTANT,
-        new cv.Scalar()
-      );
-      return contMat;
-    };
-
-    const applyOtsuThresh = (src) => {
-      let thresh = new cv.Mat();
-      cv.threshold(src, thresh, 0, 255, cv.THRESH_OTSU);
-      return thresh;
-    };
-
-    const detectCircles = (mat) => {
-      let src = mat.clone();
-      let output = cv.Mat.zeros(src.rows, src.cols, cv.CV_8UC3);
-      let contours = new cv.MatVector();
-      let hierarchy = new cv.Mat();
-      cv.findContours(
-        src,
-        contours,
-        hierarchy,
-        cv.RETR_CCOMP,
-        cv.CHAIN_APPROX_SIMPLE
-      );
-      let potentialBubbles = [];
-      for (let i = 0; i < contours.size(); i++) {
-        let c = contours.get(i);
-        let { height, width } = cv.boundingRect(c);
-        let aspectRatio = width / height;
-        if (width >= 20 && height >= 20 && aspectRatio >= 0.9 && aspectRatio <= 1.1) {
-          potentialBubbles.push(c);
+        function loadImageToCanvas(url) {
+            const img = new Image();
+            img.onload = () => {
+                const c = $('canvasInput');
+                c.width = img.naturalWidth; c.height = img.naturalHeight;
+                c.getContext('2d').drawImage(img, 0, 0);
+                if (window.cv && cv.Mat) grade();
+            };
+            img.src = url;
         }
-      }
-      let bubbleOutlines = potentialBubbles.reduce((collection, current) => {
-        let currentRect = cv.boundingRect(current);
-        let overlapping = collection.find((other) => {
-          let otherRect = cv.boundingRect(other);
-          return (
-            currentRect.x < otherRect.x + otherRect.width &&
-            currentRect.x + currentRect.width > otherRect.x &&
-            currentRect.y < otherRect.y + otherRect.height &&
-            currentRect.height + currentRect.y > otherRect.y
-          );
-        });
-        if (!overlapping) {
-          collection.push(current);
-        } else {
-          let currentArea = currentRect.width * currentRect.height;
-          let otherArea = overlapping.width * overlapping.height;
-          if (currentArea > otherArea) {
-            otherIndex = collection.indexOf(overlapping);
-            collection[otherIndex] = current;
-          }
-        }
-        return collection;
-      }, []);
-      bubbleOutlines = sortContours(bubbleOutlines);
-      for (let i = 0, length = bubbleOutlines.length; i < length; i++) {
-        let bubble = bubbleOutlines[i];
-        let circle = cv.minEnclosingCircle(bubble);
-        cv.circle(output, circle.center, circle.radius, blue, 2, cv.LINE_AA, 0);
-        const textCenter = i < 9 ? { x: circle.center.x - 5, y: circle.center.y + 5 } : { x: circle.center.x - 10, y: circle.center.y + 5 };
-        const bubbleLabel = `${i + 1}`;
-        cv.putText(output, bubbleLabel, textCenter, 1, 1, blue);
-      }
-      const optionCount = 5;
-      const questions = groupToQuestions(bubbleOutlines, optionCount);
-      for (let i = 0, length = questions.length; i < length; i++) {
-        const questionGroup = questions[i];
-        const firstCnt = questionGroup[0];
-        const lastCnt = questionGroup[optionCount - 1];
-        if (!lastCnt) {
-          throw `questionGroup i=${i} is the victim of a previous (not enough bubbles for question)`;
-        }
-        const firstBubble = cv.boundingRect(firstCnt);
-        const lastBubble = cv.boundingRect(lastCnt);
-        let point1 = new cv.Point(firstBubble.x, firstBubble.y);
-        let point2 = new cv.Point(
-          lastBubble.x + lastBubble.width,
-          lastBubble.y + lastBubble.height
-        );
-        cv.rectangle(output, point1, point2, red, 2, cv.LINE_AA, 0);
-        const textCenter = {
-          x: firstBubble.x - 30,
-          y: firstBubble.y + firstBubble.height / 2 + 5,
+        loadImageToCanvas('sheet1.jpg');
+
+        window.Module = {
+            onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                $('gradeButton').disabled = false;
+                if ($('canvasInput').width > 300) grade();
+            }
         };
-        const qNum = `Q${i + 1}`;
-        cv.putText(output, qNum, textCenter, 1, 1, red);
-      }
-      let thresh = mat.clone();
-      let answers = [];
-      for (let i = 0, length = questions.length; i < length; i++) {
-        const questionGroup = questions[i];
-        let max;
-        let table = [];
-        for (let j = 0, optionCount = questionGroup.length; j < optionCount; j++) {
-          let choice = questionGroup[j];
-          let boundingRect = cv.boundingRect(choice);
-          let innerRect = new cv.Rect(
-            boundingRect.x + 5,
-            boundingRect.y + 5,
-            boundingRect.width - 10,
-            boundingRect.height - 10
-          );
-          let region = thresh.roi(innerRect);
-          let point1 = new cv.Point(innerRect.x, innerRect.y);
-          let point2 = new cv.Point(
-            innerRect.x + innerRect.width,
-            innerRect.y + innerRect.height
-          );
-          cv.rectangle(output, point1, point2, red, 2, cv.LINE_AA, 0);
-          let blackOnly = cv.Mat.zeros(region.rows, region.cols, cv.CV_8UC1);
-          let circleMask = blackOnly.clone();
-          let calculatedRadius = (region.rows + region.cols) / 4;
-          let boundingCircle = cv.minEnclosingCircle(choice);
-          cv.circle(output, boundingCircle.center, calculatedRadius, yellow, -1);
-          cv.circle(
-            circleMask,
-            { x: region.rows / 2, y: region.cols / 2 },
-            calculatedRadius,
-            white,
-            -1
-          );
-          let whiteCircle = new cv.Mat();
-          cv.bitwise_and(region, region, whiteCircle, circleMask);
-          let regionCount = cv.countNonZero(region);
-          let circleCount = cv.countNonZero(whiteCircle);
-          table.push([["A", "B", "C", "D", "E"][j], regionCount, circleCount]);
-          if (!max || max[2] < circleCount) {
-            max = [choice, j, circleCount];
-          }
+        $('gradeButton').onclick = grade;
+        $('sample').onchange = () => loadImageToCanvas($('sample').value);
+        $('file').onchange = e => { const f = e.target.files[0]; if (f) loadImageToCanvas(URL.createObjectURL(f)); };
+
+        function grade() {
+            const rawSrc = cv.imread('canvasInput');
+            const edges = prepImage(rawSrc);
+            let warped = null, blackOrWhite = null, circleMat = null;
+            try {
+                warped = fourPointTransform(edges, rawSrc);
+                blackOrWhite = applyOtsuThresh(warped);
+                let answers;
+                [circleMat, answers] = detectCircles(blackOrWhite);
+                printAnswersToTable(answers);
+                cv.imshow('canvasOutput', circleMat);
+                const score = answers.filter(a => OPTIONS[a.answerPosition] === ANSWER_KEY[a.q - 1]).length;
+                $('info').textContent = answers.map(a => `Q${a.q}: ${OPTIONS[a.answerPosition]}`).join('   ') +
+                    `\nScore: ${score} / ${ANSWER_KEY.length} (${Math.round(100 * score / ANSWER_KEY.length)} %)`;
+                window.__debug = { answers: answers.map(a => OPTIONS[a.answerPosition]).join(''), score };
+            } catch (e) {
+                $('info').textContent = 'Could not grade this sheet: ' + (e.message || e);
+                window.__debug = { error: String(e.message || e) };
+            } finally {
+                [rawSrc, edges, warped, blackOrWhite, circleMat].forEach(m => m && m.delete());
+            }
         }
-        let correct = cv.minEnclosingCircle(max[0]);
-        cv.circle(output, correct.center, correct.radius, green, 2, cv.LINE_AA, 0);
-        answers.push({ q: i + 1, answerPosition: max[1] });
-        console.log("\nQ", i + 1);
-        console.table(table);
-      }
-      return [output, answers];
-    };
 
-    const sortContours = (contours) => {
-      const BUFFER = 1.2;
-      return contours
-        .map((c) => [c, cv.boundingRect(c)])
-        .sort((a, b) => {
-          const [, aRect] = a;
-          const [, bRect] = b;
-          if (BUFFER * aRect.y < bRect.y) return -1;
-          if (aRect.y > BUFFER * bRect.y) return 1;
-          if (aRect.x < bRect.x) return -1;
-          if (aRect.x > bRect.x) return 1;
-        })
-        .map(([c, _rect]) => c);
-    };
+        function printAnswersToTable(answers) {
+            const table = $('answerTable'), tbody = table.querySelector('tbody');
+            tbody.replaceChildren();
+            for (const answer of answers) {
+                const row = tbody.insertRow();
+                row.insertCell().textContent = answer.q;
+                const marked = OPTIONS[answer.answerPosition], key = ANSWER_KEY[answer.q - 1];
+                row.insertCell().textContent = marked;
+                row.insertCell().textContent = key;
+                row.insertCell().textContent = marked === key ? '✓' : '✗';
+            }
+            table.hidden = false;
+        }
 
-    const chunkArray = (array, size) => {
-      if (array.length <= size) {
-        return [array];
-      }
-      return [array.slice(0, size), ...chunkArray(array.slice(size), size)];
-    };
+        // gray -> blur -> Canny edges
+        function prepImage(src) {
+            const dst = new cv.Mat();
+            cv.cvtColor(src, dst, cv.COLOR_RGBA2GRAY);
+            cv.GaussianBlur(dst, dst, new cv.Size(3, 3), 0, 0, cv.BORDER_DEFAULT);
+            cv.Canny(dst, dst, 75, 200, 3, false);
+            return dst;
+        }
 
-    const groupToQuestions = (outlines, optionCount) => {
-      return chunkArray(outlines, optionCount);
-    };
-  </script>
+        // Find the largest contour; it must simplify to 4 corners (the sheet). Warp the gray image to a rectangle.
+        function fourPointTransform(edges, rgba) {
+            const contours = new cv.MatVector(), hierarchy = new cv.Mat();
+            cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+            let best = -1, bestArea = -1;
+            for (let i = 0; i < contours.size(); i++) {
+                const cnt = contours.get(i);
+                const area = cv.contourArea(cnt, false);
+                if (area > bestArea) { bestArea = area; best = i; }
+                cnt.delete();
+            }
+            if (best < 0) { contours.delete(); hierarchy.delete(); throw new Error('no contours'); }
+            const biggest = contours.get(best);
+            const approx = new cv.Mat();
+            cv.approxPolyDP(biggest, approx, 0.05 * cv.arcLength(biggest, false), true);
+            biggest.delete(); contours.delete(); hierarchy.delete();
+            if (approx.rows !== 4) { approx.delete(); throw new Error('no 4-corner outline found'); }
+
+            const d = approx.data32S;
+            const pts = [0, 1, 2, 3].map(i => ({ x: d[2 * i], y: d[2 * i + 1] }));
+            approx.delete();
+            pts.sort((a, b) => a.y - b.y);              // two top corners first
+            const [tl, tr] = pts[0].x < pts[1].x ? [pts[0], pts[1]] : [pts[1], pts[0]];
+            const [bl, br] = pts[2].x < pts[3].x ? [pts[2], pts[3]] : [pts[3], pts[2]];
+            const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+            const outputWidth = Math.max(dist(br, bl), dist(tr, tl));
+            const outputHeight = Math.max(dist(tr, br), dist(tl, bl));
+            const dstCoords = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, outputWidth - 1, 0, outputWidth - 1, outputHeight - 1, 0, outputHeight - 1]);
+            const srcCoords = cv.matFromArray(4, 1, cv.CV_32FC2, [tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y]);
+            const M = cv.getPerspectiveTransform(srcCoords, dstCoords);
+            const gray = new cv.Mat(), warped = new cv.Mat();
+            cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+            cv.warpPerspective(gray, warped, M, new cv.Size(outputWidth, outputHeight), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar());
+            [dstCoords, srcCoords, M, gray].forEach(m => m.delete());
+            return warped;
+        }
+
+        // ink -> white, paper -> black
+        function applyOtsuThresh(src) {
+            const thresh = new cv.Mat();
+            cv.threshold(src, thresh, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU);
+            return thresh;
+        }
+
+        function detectCircles(thresh) {
+            const output = new cv.Mat();
+            cv.cvtColor(thresh, output, cv.COLOR_GRAY2RGBA);
+            const contours = new cv.MatVector(), hierarchy = new cv.Mat();
+            cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+            // bubbles: roughly square bounding boxes of at least 20 x 20 px
+            const handles = [];             // every contours.get() handle, deleted at the end
+            let bubbles = [];
+            for (let i = 0; i < contours.size(); i++) {
+                const c = contours.get(i);
+                handles.push(c);
+                const rect = cv.boundingRect(c);
+                const aspectRatio = rect.width / rect.height;
+                if (rect.width >= 20 && rect.height >= 20 && aspectRatio >= 0.9 && aspectRatio <= 1.1) bubbles.push({ c, rect });
+            }
+            // keep the larger of two overlapping candidates
+            bubbles = bubbles.reduce((kept, cur) => {
+                const r = cur.rect;
+                const other = kept.findIndex(({ rect: o }) => r.x < o.x + o.width && r.x + r.width > o.x && r.y < o.y + o.height && r.y + r.height > o.y);
+                if (other < 0) kept.push(cur);
+                else if (r.width * r.height > kept[other].rect.width * kept[other].rect.height) kept[other] = cur;
+                return kept;
+            }, []);
+            bubbles = sortBubbles(bubbles);
+            bubbles.forEach(({ c }, i) => {
+                const circle = cv.minEnclosingCircle(c);
+                cv.circle(output, circle.center, circle.radius, blue, 2, cv.LINE_AA, 0);
+                cv.putText(output, `${i + 1}`, new cv.Point(circle.center.x - (i < 9 ? 5 : 10), circle.center.y + 5), cv.FONT_HERSHEY_PLAIN, 1, blue);
+            });
+
+            const optionCount = OPTIONS.length;
+            const questions = [];
+            for (let i = 0; i < bubbles.length; i += optionCount) questions.push(bubbles.slice(i, i + optionCount));
+            const answers = [];
+            try {
+                questions.forEach((group, i) => {
+                    if (group.length < optionCount) throw new Error(`question ${i + 1} has only ${group.length} bubbles`);
+                    const first = group[0].rect, last = group[optionCount - 1].rect;
+                    cv.rectangle(output, new cv.Point(first.x, first.y), new cv.Point(last.x + last.width, last.y + last.height), yellow, 2, cv.LINE_AA, 0);
+                    cv.putText(output, `Q${i + 1}`, new cv.Point(first.x - 30, first.y + first.height / 2 + 5), cv.FONT_HERSHEY_PLAIN, 1, yellow);
+
+                    // the answer is the bubble with the most "ink" inside a circle mask
+                    let max = null;
+                    group.forEach(({ c, rect }, j) => {
+                        const inner = new cv.Rect(rect.x + 5, rect.y + 5, rect.width - 10, rect.height - 10);
+                        const region = thresh.roi(inner);
+                        const circleMask = cv.Mat.zeros(region.rows, region.cols, cv.CV_8UC1);
+                        cv.circle(circleMask, new cv.Point(region.cols / 2, region.rows / 2), (region.rows + region.cols) / 4, white, -1);
+                        const inCircle = new cv.Mat();
+                        cv.bitwise_and(region, region, inCircle, circleMask);
+                        const count = cv.countNonZero(inCircle);
+                        if (!max || count > max.count) max = { c, j, count };
+                        [region, circleMask, inCircle].forEach(m => m.delete());
+                    });
+                    // compare with the answer key: green if right, red if wrong
+                    const chosen = cv.minEnclosingCircle(max.c);
+                    cv.circle(output, chosen.center, chosen.radius, OPTIONS[max.j] === ANSWER_KEY[i] ? green : red, 3, cv.LINE_AA, 0);
+                    answers.push({ q: i + 1, answerPosition: max.j });
+                });
+            } finally {
+                handles.forEach(h => h.delete());
+                contours.delete(); hierarchy.delete();
+            }
+            if (!answers.length) { output.delete(); throw new Error('no bubbles found'); }
+            return [output, answers];
+        }
+
+        // reading order: rows top to bottom (with some tolerance), then left to right
+        function sortBubbles(bubbles) {
+            const BUFFER = 1.2;
+            return bubbles.slice().sort(({ rect: a }, { rect: b }) => {
+                if (BUFFER * a.y < b.y) return -1;
+                if (a.y > BUFFER * b.y) return 1;
+                return a.x - b.x;
+            });
+        }
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

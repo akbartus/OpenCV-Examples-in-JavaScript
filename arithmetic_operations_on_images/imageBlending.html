@@ -1,41 +1,71 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
+
 <head>
-    <meta charset="utf-8">
-    <title>Adding Images (Matrixes) with Blending in OpenCV.js</title>
-    <script async src="https://docs.opencv.org/4.8.0/opencv.js" type="text/javascript"></script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Image blending · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 360px; }
+        .row figure img, .row figure canvas { width: 100%; }
+    </style>
 </head>
 
 <body>
-    <p id="status">OpenCV.js is loading...</p>
-    <div>
-        <img src="img1.jpg" id="imgInput1" width="300" height="200">
-        <img src="img2.jpg" id="imgInput2" width="300" height="200">
-        <canvas id="canvasOutput"></canvas>
+    <h1>Image blending</h1>
+    <p class="lead">Blending is a weighted sum: <code>dst = α·src1 + β·src2 + γ</code> (<code>cv.addWeighted</code>). With α + β = 1 the result looks like a cross-fade between the two images.</p>
+    <span id="status">Loading OpenCV.js…</span>
 
+    <div class="toolbar">
+        <label>α <input type="range" id="alpha" min="0" max="1" step="0.01" value="0.5"> <span id="alphaVal">0.50</span></label>
     </div>
-    <script type="text/javascript">
-        let Module = {
-            onRuntimeInitialized() {
-                document.getElementById('status').innerHTML = 'OpenCV.js is ready.';
-                onOpenCvReady()
-            }
-        };
-        function onOpenCvReady() {
-            let src1 = cv.imread("imgInput1");
-            let src2 = cv.imread("imgInput2");
-            let dst = new cv.Mat();
-            let alpha = 0.5; // Weight for the first image
-            let beta = 0.5;  // Weight for the second image
-            let gamma = 0;   // Scalar added to the result
+    <div class="row">
+        <figure><img src="blend_a.jpg" id="imgInput1" alt="Image 1"><figcaption>src1</figcaption></figure>
+        <figure><img src="blend_b.jpg" id="imgInput2" alt="Image 2"><figcaption>src2</figcaption></figure>
+        <figure><canvas id="canvasOutput"></canvas><figcaption>Result</figcaption></figure>
+    </div>
+
+    <p class="lead" style="font-size: 0.85em">Sample photos: <a href="https://commons.wikimedia.org/wiki/File:Hong_Kong_skyscrapers_in_a_night_of_typhoon.jpg">"Hong Kong skyscrapers in a night of typhoon"</a> by Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>, via Wikimedia Commons; cropped to 3:2 and resized<br>
+        <a href="https://commons.wikimedia.org/wiki/File:New_York_City_at_night_HDR.jpg">"New York City at night HDR"</a> by Paulo Barcellos Jr., <a href="https://creativecommons.org/licenses/by-sa/2.0/">CC BY-SA 2.0</a>, via Wikimedia Commons; cropped to 3:2 and resized.</p>
+    <script>
+        const $ = id => document.getElementById(id);
+        // cv.imread(<img>) uses the *displayed* size of the image (CSS may shrink it), so read the
+        // image at its natural size through an off-screen canvas instead.
+        function imreadNatural(im) {
+            const c = document.createElement('canvas');
+            c.width = im.naturalWidth; c.height = im.naturalHeight;
+            c.getContext('2d').drawImage(im, 0, 0);
+            return cv.imread(c);
+        }
+        // resolves when every <img> on the page has finished loading
+        const imagesLoaded = () => Promise.all([...document.images].map(im => im.complete ? 0 : new Promise(r => im.onload = im.onerror = r)));        let src1, src2, dst;
+
+        function blend() {
+            const alpha = +$('alpha').value;   // weight of the first image
+            const beta = 1 - alpha;            // weight of the second image
+            const gamma = 0;                   // scalar added to every pixel
+            $('alphaVal').textContent = alpha.toFixed(2);
             cv.addWeighted(src1, alpha, src2, beta, gamma, dst);
             cv.imshow('canvasOutput', dst);
-            src1.delete();
-            src2.delete();
-            dst.delete();
-
+            window.__debug = { alpha, pixel: Array.from(dst.ucharPtr(100, 100)) };
         }
+
+        window.Module = {
+            async onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                await imagesLoaded();
+                src1 = imreadNatural($('imgInput1'));
+                src2 = imreadNatural($('imgInput2'));
+                if (src2.cols !== src1.cols || src2.rows !== src1.rows) cv.resize(src2, src2, new cv.Size(src1.cols, src1.rows));
+                dst = new cv.Mat();
+                blend();
+                $('alpha').addEventListener('input', blend);
+            }
+        };
     </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

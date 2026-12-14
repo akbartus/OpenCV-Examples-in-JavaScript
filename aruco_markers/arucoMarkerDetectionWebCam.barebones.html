@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html>
+<!-- ArUco marker detection in video, minimal version. Needs aruco_card_fdcl.mp4 next to this file (DICT_ARUCO_ORIGINAL markers;
+     video from https://github.com/fdcl-gwu/aruco-markers, (c) 2021 Flight Dynamics and Control Lab, BSD 3-Clause). -->
+<head>
+<meta charset="utf-8">
+<title>ArUco markers in video (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    button { padding: 6px 18px; font-size: 15px; cursor: pointer; }
+    canvas { display: block; max-width: 100%; margin-top: 8px; }
+    pre { font-size: 14px; }
+</style>
+</head>
+<body>
+<button id="play" disabled>Play</button>
+<canvas id="out"></canvas>
+<pre id="info"></pre>
+<video id="video" src="aruco_card_fdcl.mp4" muted playsinline loop style="display:none"></video>
+<!-- Webcam instead: VIDEO.srcObject = await navigator.mediaDevices.getUserMedia({ video: true }); VIDEO.play();
+     (and use the dictionary your printed markers come from, e.g. DICT_4X4_100 for marker_for_video.pdf) -->
+
+<script>
+const VIDEO = document.getElementById('video');
+let W, H, src, rgb, detector, corners, ids, rejected, ctx;
+
+var Module = { onRuntimeInitialized: async () => {
+    await new Promise(r => VIDEO.readyState >= 2 ? r() : (VIDEO.onloadeddata = r));
+    W = VIDEO.videoWidth; H = VIDEO.videoHeight;
+    // 1. create everything ONCE and reuse it every frame (creating Mats per frame leaks memory)
+    src = new cv.Mat(H, W, cv.CV_8UC4); rgb = new cv.Mat();
+    corners = new cv.MatVector(); ids = new cv.Mat(); rejected = new cv.MatVector();
+    const dictionary = cv.getPredefinedDictionary(cv.DICT_ARUCO_ORIGINAL);
+    const params = new cv.aruco_DetectorParameters(), refine = new cv.aruco_RefineParameters(10, 3, true);
+    detector = new cv.aruco_ArucoDetector(dictionary, params, refine);
+    dictionary.delete(); params.delete(); refine.delete();   // the detector keeps its own copies
+    const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    document.getElementById('play').disabled = false;
+} };
+
+function processFrame() {
+    // 2. copy the current video frame into the RGBA Mat `src`
+    ctx.drawImage(VIDEO, 0, 0, W, H);
+    src.data.set(ctx.getImageData(0, 0, W, H).data);
+    // 3. detect markers (on RGB: drawDetectedMarkers needs 1 or 3 channels)
+    cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB);
+    detector.detectMarkers(rgb, corners, ids, rejected);
+    // 4. draw outlines + ids
+    if (ids.rows > 0) cv.drawDetectedMarkers(rgb, corners, ids);
+    cv.imshow('out', rgb);
+    document.getElementById('info').textContent = 'ids: ' + Array.from(ids.data32S.slice(0, ids.rows)).join(', ');
+    if (!VIDEO.paused) requestAnimationFrame(processFrame);
+}
+
+document.getElementById('play').onclick = () => {
+    if (VIDEO.paused) { VIDEO.play(); requestAnimationFrame(processFrame); document.getElementById('play').textContent = 'Stop'; }
+    else { VIDEO.pause(); document.getElementById('play').textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

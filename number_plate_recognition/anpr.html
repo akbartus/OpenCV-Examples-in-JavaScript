@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Number Plate Recognition · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .stage > canvas + canvas { cursor: pointer; }
+        #view { max-width: min(960px, 100%); }
+        #plate, #bin, #chars { image-rendering: pixelated; background: var(--surface-container); min-height: 40px; }
+        #plateText { font: 500 36px/44px var(--mono); letter-spacing: 4px; margin: 4px 0; }
+        #plateText:empty { display: none; }
+        .credits { font-size: 12px; color: var(--on-surface-variant); max-width: 960px; }
+    </style>
+</head>
+
+<body>
+    <h1>Number plate recognition (ANPR)</h1>
+    <p class="lead">Find the licence plate with a Haar cascade or with classic morphology (dark characters on a light
+        strip make strong vertical edges), straighten it with a perspective warp, binarise it, cut out the characters
+        with connected components and read them with Tesseract.js OCR. The sample plates are Russian
+        (Latin-looking Cyrillic letters), which is also what the bundled Haar cascade was trained on.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <button id="btnDetect" disabled>Detect plate</button>
+        <label>Sample <select id="sample"></select></label>
+        <label>Photo <input type="file" id="file" accept="image/*"></label>
+        <button id="btnCam" class="outlined" disabled>Use camera</button>
+        <label>Detector <select id="method">
+                <option value="haar">Haar cascade</option>
+                <option value="morph">Morphology + contours</option>
+            </select></label>
+    </div>
+    <div class="toolbar">
+        <label>Threshold <select id="thresh">
+                <option value="otsu">Otsu</option>
+                <option value="flat">Flatten lighting + Otsu</option>
+                <option value="adaptive">Adaptive</option>
+            </select></label>
+        <label>OCR input <select id="ocrInput">
+                <option value="chars">Segmented characters</option>
+                <option value="bin">Whole binary plate</option>
+                <option value="gray">Grey plate</option>
+            </select></label>
+        <button id="btnRead" disabled>Read plate</button>
+    </div>
+
+    <div class="row">
+        <figure>
+            <div class="stage"><canvas id="view"></canvas><canvas id="overlay"></canvas></div>
+            <figcaption>Candidates (green = best). Click another box to choose it.</figcaption>
+        </figure>
+    </div>
+    <div class="row">
+        <figure><canvas id="plate"></canvas><figcaption>Rectified plate (warpPerspective)</figcaption></figure>
+        <figure><canvas id="bin"></canvas><figcaption>Binarised (characters white)</figcaption></figure>
+        <figure><canvas id="chars"></canvas><figcaption>Segmented characters (connected components)</figcaption></figure>
+    </div>
+    <div id="plateText" title="OCR result (after the syntax check, if it applied)"></div>
+    <pre id="info"></pre>
+    <p class="credits" id="credits"></p>
+
+    <script>
+        /*
+         * Pipeline
+         *  1. Detection (pick one):
+         *     a) Haar cascade (haarcascade_russian_plate_number.xml, trained on European-style plates). The XML is
+         *        fetched and written into Emscripten's in-memory file system so CascadeClassifier.load() can read it.
+         *        Each hit is refined inside a slightly larger box: Otsu threshold → largest plate-shaped contour.
+         *     b) Classic morphology, on an image pyramid (so small and large plates both fit the fixed kernels):
+         *        blackhat (dark details on a light background) → Sobel-x (characters = many vertical edges)
+         *        → blur + close with a wide kernel (merge the characters into one blob) → Otsu (+2 stricter
+         *        thresholds) → contours
+         *        → minAreaRect, keep aspect ratio 2–6 and a sensible area.
+         *  2. Every candidate is rectified: the 4 corners of its rotated rectangle → warpPerspective to an
+         *     upright, up-scaled plate (100 px high). This also removes small rotations (deskew).
+         *  3. Grey → Otsu (optionally after flattening the lighting), or adaptive threshold (characters white) → keep only what lies inside the convex hull of
+         *     the light plate surface → small opening → connectedComponentsWithStats.
+         *     Character-shaped blobs that sit in one row with similar heights are kept; their count ranks the
+         *     candidates (a real plate has 5–9). The kept blobs are rescaled into a clean black-on-white strip.
+         *  4. OCR (only when you press "Read plate"): Tesseract.js v5 is loaded on demand from jsDelivr, with a
+         *     whitelist A–Z 0–9 and page-segmentation mode 7 (one text line).
+         *  5. Syntax check: if the text fits the Russian plate pattern after swapping look-alikes by position
+         *     (O↔0, B↔8 …), the corrected text is shown. Other countries would need their own pattern.
+         */
+        const $ = id => document.getElementById(id);
+        const SAMPLES = [
+            {
+                file: 'images/moskvich_snow.jpg', truth: 'P193CC177', name: 'Moskvich 412 in snow',
+                credit: 'Artyom Svetlov, CC BY 4.0', url: 'https://commons.wikimedia.org/wiki/File:Auto_Moskvich-412-028_(Izh)_Bolotnikovskaya_Street_53,_Moscow_Bolotnikovskaya_Street_53,_Moscow_%D0%A0193%D0%A1%D0%A1177_2025-02_1141.JPG'
+            },
+            {
+                file: 'images/moskvitch_parking.jpg', truth: 'B583AH777', name: 'Moskvitch 2140, car park',
+                credit: 'Artyom Svetlov, CC BY 4.0', url: 'https://commons.wikimedia.org/wiki/File:Auto_Moskvitch_2140_Moscow_Otkrytoye_Highway_%D0%92583%D0%90%D0%9D777_2014-06_1404053276.JPG'
+            },
+            {
+                file: 'images/toyota_front.jpg', truth: 'C051KO199', name: 'Toyota Camry, close-up',
+                credit: 'Rakoon, CC0', url: 'https://commons.wikimedia.org/wiki/File:4373_Russian_license_plate_Toyota_car.jpg'
+            },
+        ];
+        const MAX_W = 960;               // photos are shown/processed at most this wide
+        const PLATE_H = 100;             // height of the rectified plate
+        const WHITELIST = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+        let src = null;                  // current RGBA image (cv.Mat)
+        let cascade = null, candidates = [], chosen = -1, truth = null;
+        let stream = null, camVideo = null, camCanvas = null;
+        let worker = null;               // Tesseract worker, created on first "Read plate"
+        window.__debug = {};
+
+        const view = $('view'), overlay = $('overlay'), octx = overlay.getContext('2d');
+
+        SAMPLES.forEach((s, i) => $('sample').add(new Option(`${s.name} (${s.truth})`, i)));
+        $('credits').innerHTML = 'Sample photos from Wikimedia Commons: ' + SAMPLES.map(s =>
+            `<a href="${s.url}" target="_blank" rel="noopener">${s.name}</a> by ${s.credit}`).join('; ') +
+            '. Cascade: OpenCV haarcascade_russian_plate_number.xml (Apache-2.0). OCR: Tesseract.js (Apache-2.0).';
+
+        window.Module = {
+            async onRuntimeInitialized() {
+                // Put the cascade XML into the Emscripten virtual file system, then load it from there.
+                const name = 'haarcascade_russian_plate_number.xml';
+                const data = new Uint8Array(await (await fetch(name)).arrayBuffer());
+                cv.FS_createDataFile('/', name, data, true, false, false);
+                cascade = new cv.CascadeClassifier();
+                if (!cascade.load(name)) throw new Error('cascade did not load');
+                $('status').textContent = 'OpenCV.js is ready';
+                ['btnDetect', 'btnCam', 'btnRead'].forEach(id => $(id).disabled = false);
+                await loadSample(0);
+            }
+        };
+
+        // ---------- input ----------
+        function setImage(el) {                         // el: <img> or <canvas>; scaled to ≤ MAX_W
+            const w = el.naturalWidth || el.videoWidth || el.width, h = el.naturalHeight || el.videoHeight || el.height;
+            const s = Math.min(1, MAX_W / w);
+            view.width = overlay.width = Math.round(w * s); view.height = overlay.height = Math.round(h * s);
+            view.getContext('2d').drawImage(el, 0, 0, view.width, view.height);
+            if (src) src.delete();
+            src = cv.imread(view);
+        }
+        function loadImg(url) {
+            return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+        }
+        async function loadSample(i) {
+            stopCamera();
+            setImage(await loadImg(SAMPLES[i].file));
+            truth = SAMPLES[i].truth;
+            detect();
+        }
+        $('sample').addEventListener('change', e => loadSample(+e.target.value));
+        $('file').addEventListener('change', async e => {
+            const f = e.target.files[0]; if (!f) return;
+            stopCamera();
+            const url = URL.createObjectURL(f);
+            setImage(await loadImg(url)); URL.revokeObjectURL(url);
+            truth = null; detect();
+        });
+        $('btnDetect').addEventListener('click', () => detect());
+        $('method').addEventListener('change', () => { if (!stream) detect(); });
+        $('thresh').addEventListener('change', () => { if (!stream) detect(); });
+
+        // ---------- camera: detect live, "Read plate" freezes the frame and runs OCR ----------
+        $('btnCam').addEventListener('click', async () => {
+            if (stream) { stopCamera(); return; }
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: 1280, height: 720 } });
+            } catch (err) { $('status').textContent = 'Camera unavailable: ' + err.message; return; }
+            camVideo = document.createElement('video');
+            camVideo.srcObject = stream; camVideo.muted = true; camVideo.playsInline = true;
+            await camVideo.play();
+            $('btnCam').textContent = 'Stop camera'; truth = null;
+            requestAnimationFrame(camLoop);
+        });
+        function camLoop() {
+            if (!stream) return;
+            setImage(camVideo);
+            detect({ live: true });
+            requestAnimationFrame(camLoop);
+        }
+        function stopCamera() {
+            if (!stream) return;
+            stream.getTracks().forEach(t => t.stop()); stream = null;
+            $('btnCam').textContent = 'Use camera';
+        }
+
+        // ---------- geometry helpers ----------
+        function boxPoints(rr) {                         // corners of a cv.RotatedRect
+            const a = rr.angle * Math.PI / 180, c = Math.cos(a) / 2, s = Math.sin(a) / 2;
+            const { width: w, height: h } = rr.size, { x, y } = rr.center;
+            return [[x - c * w + s * h, y - s * w - c * h], [x + c * w + s * h, y + s * w - c * h],
+            [x + c * w - s * h, y + s * w + c * h], [x - c * w - s * h, y - s * w + c * h]];
+        }
+        // Order 4 points as top-left, top-right, bottom-right, bottom-left (fine for rotations < 45°)
+        function orderCorners(p) {
+            const bySum = [...p].sort((a, b) => (a[0] + a[1]) - (b[0] + b[1]));
+            const byDiff = [...p].sort((a, b) => (a[1] - a[0]) - (b[1] - b[0]));
+            return [bySum[0], byDiff[0], bySum[3], byDiff[3]];
+        }
+        const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+        function bbox(pts) {
+            const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+            return { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
+        }
+        function iou(a, b) {
+            const x0 = Math.max(a.x, b.x), y0 = Math.max(a.y, b.y), x1 = Math.min(a.x + a.w, b.x + b.w), y1 = Math.min(a.y + a.h, b.y + b.h);
+            const i = Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
+            return i / (a.w * a.h + b.w * b.h - i);
+        }
+
+        // ---------- 1a. Haar cascade ----------
+        function detectHaar(gray) {
+            const eq = new cv.Mat(), rects = new cv.RectVector();
+            cv.equalizeHist(gray, eq);
+            cascade.detectMultiScale(eq, rects, 1.05, 3, 0, new cv.Size(48, 16), new cv.Size(0, 0));
+            const out = [];
+            for (let i = 0; i < rects.size(); i++) {
+                const r = rects.get(i);
+                out.push({ pts: refineInBox(gray, r) || [[r.x, r.y], [r.x + r.width, r.y], [r.x + r.width, r.y + r.height], [r.x, r.y + r.height]], how: 'haar' });
+            }
+            eq.delete(); rects.delete();
+            return out;
+        }
+        // Tighten/deskew a Haar box: Otsu inside a larger box, largest plate-shaped bright contour → minAreaRect.
+        function refineInBox(gray, r) {
+            const mx = r.width * 0.15, my = r.height * 0.35;
+            const x = Math.max(0, Math.round(r.x - mx)), y = Math.max(0, Math.round(r.y - my));
+            const w = Math.min(gray.cols - x, Math.round(r.width + 2 * mx)), h = Math.min(gray.rows - y, Math.round(r.height + 2 * my));
+            const roi = gray.roi(new cv.Rect(x, y, w, h)), bin = new cv.Mat();
+            cv.threshold(roi, bin, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+            const contours = new cv.MatVector(), hier = new cv.Mat();
+            cv.findContours(bin, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+            let best = null, bestArea = 0.4 * r.width * r.height;
+            for (let i = 0; i < contours.size(); i++) {
+                const c = contours.get(i), rr = cv.minAreaRect(c);
+                const lw = Math.max(rr.size.width, rr.size.height), sh = Math.min(rr.size.width, rr.size.height);
+                const area = lw * sh;
+                if (sh > 0 && lw / sh > 2 && lw / sh < 6.5 && area > bestArea && area < 2 * r.width * r.height) { bestArea = area; best = rr; }
+                c.delete();
+            }
+            roi.delete(); bin.delete(); contours.delete(); hier.delete();
+            return best && boxPoints(best).map(([px, py]) => [px + x, py + y]);
+        }
+
+        // ---------- 1b. morphology + contours ----------
+        function detectMorph(gray) {
+            const out = [];
+            const k1 = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(13, 5));
+            const k2 = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(21, 5));
+            const k3 = cv.Mat.ones(3, 3, cv.CV_8U);
+            let level = gray.clone();
+            for (let scale = 1; level.cols >= 160; scale /= 2) {
+                const bh = new cv.Mat(), gx = new cv.Mat(), bin = new cv.Mat();
+                cv.morphologyEx(level, bh, cv.MORPH_BLACKHAT, k1);          // dark strokes on a light background
+                cv.Sobel(bh, gx, cv.CV_32F, 1, 0, 3);                       // vertical edges (character sides)
+                cv.convertScaleAbs(gx, gx);
+                cv.normalize(gx, gx, 0, 255, cv.NORM_MINMAX);
+                cv.GaussianBlur(gx, gx, new cv.Size(5, 5), 0);
+                cv.morphologyEx(gx, gx, cv.MORPH_CLOSE, k2);                // glue the characters together
+                // In busy photos (bricks, branches) Otsu alone lets the plate blob merge with its surroundings,
+                // so also try two stricter thresholds; the character-count check later picks the real plate.
+                const otsu = cv.threshold(gx, bin, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+                const imgArea = level.cols * level.rows;
+                for (const t of [otsu, otsu + (255 - otsu) / 3, otsu + 2 * (255 - otsu) / 3]) {
+                    cv.threshold(gx, bin, t, 255, cv.THRESH_BINARY);
+                    cv.erode(bin, bin, k3, new cv.Point(-1, -1), 2);        // remove thin noise
+                    cv.dilate(bin, bin, k3, new cv.Point(-1, -1), 2);
+                    const contours = new cv.MatVector(), hier = new cv.Mat();
+                    cv.findContours(bin, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+                    for (let i = 0; i < contours.size(); i++) {
+                        const c = contours.get(i), rr = cv.minAreaRect(c);
+                        c.delete();
+                        const lw = Math.max(rr.size.width, rr.size.height), sh = Math.min(rr.size.width, rr.size.height);
+                        if (sh < 8 || lw / sh < 2 || lw / sh > 6) continue;                    // aspect 2–6
+                        if (lw * sh < imgArea * 0.0008 || lw * sh > imgArea * 0.25) continue;   // area
+                        out.push({ pts: boxPoints(rr).map(([x, y]) => [x / scale, y / scale]), how: 'morph' });
+                    }
+                    contours.delete(); hier.delete();
+                }
+                bh.delete(); gx.delete(); bin.delete();
+                const next = new cv.Mat();
+                cv.pyrDown(level, next); level.delete(); level = next;           // next pyramid level (½ size)
+            }
+            level.delete(); k1.delete(); k2.delete(); k3.delete();
+            return out;
+        }
+
+        // ---------- 2. rectify ----------
+        function rectify(gray, pts) {
+            let [tl, tr, br, bl] = orderCorners(pts);
+            // grow the quad a little (3 % sideways, 12 % up/down) so characters do not touch the crop border
+            const u = [tr[0] - tl[0], tr[1] - tl[1]], v = [bl[0] - tl[0], bl[1] - tl[1]], ex = 0.03, ey = 0.12;
+            const grow = (p, sx, sy) => [p[0] + sx * ex * u[0] + sy * ey * v[0], p[1] + sx * ex * u[1] + sy * ey * v[1]];
+            [tl, tr, br, bl] = [grow(tl, -1, -1), grow(tr, 1, -1), grow(br, 1, 1), grow(bl, -1, 1)];
+            const wSrc = (dist(tl, tr) + dist(bl, br)) / 2, hSrc = (dist(tl, bl) + dist(tr, br)) / 2;
+            const aspect = Math.min(6, Math.max(2, wSrc / Math.max(1, hSrc)));
+            const W = Math.round(PLATE_H * aspect), H = PLATE_H;
+            const s = cv.matFromArray(4, 1, cv.CV_32FC2, [...tl, ...tr, ...br, ...bl]);
+            const d = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, W, 0, W, H, 0, H]);
+            const M = cv.getPerspectiveTransform(s, d), out = new cv.Mat();
+            cv.warpPerspective(gray, out, M, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+            s.delete(); d.delete(); M.delete();
+            return out;
+        }
+
+        // ---------- 3. binarise + connected components ----------
+        // The crop usually contains some car body or frame around the plate, which binarises as "dark" and
+        // merges with the outer characters. Characters are dark holes INSIDE the light plate surface, so:
+        // light blobs (≥ 10 % of the largest, i.e. the plate and its region-code box) → convex hull → mask.
+        function keepInsidePlate(bin) {
+            const light = new cv.Mat(), labels = new cv.Mat(), stats = new cv.Mat(), cents = new cv.Mat();
+            cv.bitwise_not(bin, light);
+            const n = cv.connectedComponentsWithStats(light, labels, stats, cents, 8, cv.CV_32S);
+            let maxA = 0;
+            for (let i = 1; i < n; i++) maxA = Math.max(maxA, stats.intAt(i, cv.CC_STAT_AREA));
+            const pts = [], L = labels.data32S, W = bin.cols;
+            for (let i = 1; i < n; i++) {
+                if (stats.intAt(i, cv.CC_STAT_AREA) < 0.1 * maxA) continue;
+                const x0 = stats.intAt(i, 0), y0 = stats.intAt(i, 1), w = stats.intAt(i, 2), h = stats.intAt(i, 3);
+                // left-most and right-most pixel of every row is enough for the hull
+                for (let y = y0; y < y0 + h; y++) {
+                    let a = -1, b = -1;
+                    for (let x = x0; x < x0 + w; x++) if (L[y * W + x] === i) { if (a < 0) a = x; b = x; }
+                    if (a >= 0) pts.push(a, y, b, y);
+                }
+            }
+            if (pts.length >= 6) {
+                const ptMat = cv.matFromArray(pts.length / 2, 1, cv.CV_32SC2, pts), hull = new cv.Mat();
+                cv.convexHull(ptMat, hull, false, true);
+                const mask = cv.Mat.zeros(bin.rows, bin.cols, cv.CV_8UC1), hv = new cv.MatVector();
+                hv.push_back(hull);
+                cv.drawContours(mask, hv, 0, new cv.Scalar(255), cv.FILLED);
+                const k = cv.Mat.ones(5, 5, cv.CV_8U); cv.erode(mask, mask, k); k.delete();   // stay off the edge
+                cv.bitwise_and(bin, mask, bin);
+                ptMat.delete(); hull.delete(); mask.delete(); hv.delete();
+            }
+            light.delete(); labels.delete(); stats.delete(); cents.delete();
+        }
+
+        const CHAR_H = 48;               // characters are rescaled to this height for OCR
+        function segment(plate, method) {
+            const bin = new cv.Mat(), H = plate.rows, W = plate.cols;
+            if (method === 'adaptive') {
+                cv.adaptiveThreshold(plate, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, 2 * Math.round(H / 4) + 1, 10);
+            } else {
+                // "Flatten": a closing with a kernel wider than a stroke erases the dark characters and leaves the
+                // background brightness (incl. shadows); plate / background is evenly lit. Helps with shadows,
+                // but also brightens the dark surroundings, so it is an option rather than the default.
+                const flat = plate.clone();
+                if (method === 'flat') {
+                    const bg = new cv.Mat(), kb = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(Math.round(H / 3), Math.round(H / 3)));
+                    cv.morphologyEx(plate, bg, cv.MORPH_CLOSE, kb); kb.delete();
+                    cv.divide(plate, bg, flat, 255); bg.delete();
+                }
+                // Otsu's threshold is computed on the central band only (mostly plate: light background + dark
+                // characters), then applied to the whole crop; car body or snow around the plate cannot skew it.
+                const band = flat.roi(new cv.Rect(Math.round(W * 0.1), Math.round(H * 0.25), Math.round(W * 0.8), Math.round(H * 0.5)));
+                const tmp = new cv.Mat(), t = cv.threshold(band, tmp, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+                cv.threshold(flat, bin, t, 255, cv.THRESH_BINARY_INV);
+                band.delete(); tmp.delete(); flat.delete();
+            }
+            keepInsidePlate(bin);
+            // opening removes thin lines (twigs, scratches) that would glue characters together
+            const k = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(3, 3));
+            cv.morphologyEx(bin, bin, cv.MORPH_OPEN, k); k.delete();
+            const labels = new cv.Mat(), stats = new cv.Mat(), cents = new cv.Mat();
+            const n = cv.connectedComponentsWithStats(bin, labels, stats, cents, 8, cv.CV_32S);
+            let blobs = [];
+            for (let i = 1; i < n; i++) {
+                const [x, y, w, h, area] = [0, 1, 2, 3, 4].map(k => stats.intAt(i, k));
+                // character-like: 20–95 % of the crop height, narrower than tall, reasonably filled, not on the border
+                if (h < 0.2 * H || h > 0.95 * H || w > 1.3 * h || w < 0.15 * h) continue;   // < 0.15: frame lines
+                if (area < 0.15 * w * h || y === 0 || y + h >= H || x === 0 || x + w >= W) continue;
+                blobs.push({ x, y, w, h, cy: y + h / 2, label: i });
+            }
+            // Characters form a row of similar-height blobs. Use each blob as a seed, count blobs of 60–130 % its
+            // height whose centres are on the same line, keep the best row. This drops "RUS", bolts, dirt.
+            let best = [];
+            for (const s of blobs) {
+                const row = blobs.filter(b => b.h > 0.6 * s.h && b.h < 1.3 * s.h && Math.abs(b.cy - s.cy) < 0.5 * s.h);
+                if (row.length > best.length || (row.length === best.length && row.length && s.h > best.seedH)) { best = row; best.seedH = s.h; }
+            }
+            blobs = [...best].sort((a, b) => a.x - b.x);
+            // clean image for OCR: every kept blob rescaled to CHAR_H, black on white, evenly spaced
+            const L = labels.data32S, gap = Math.round(CHAR_H * 0.25), pad = 16;
+            const widths = blobs.map(b => Math.max(1, Math.round(b.w * CHAR_H / b.h)));
+            const clean = new cv.Mat(CHAR_H + 2 * pad, Math.max(1, widths.reduce((s, w) => s + w + gap, 2 * pad - gap)), cv.CV_8UC1, new cv.Scalar(255));
+            let ox = pad;
+            blobs.forEach((b, j) => {
+                const one = new cv.Mat(b.h, b.w, cv.CV_8UC1, new cv.Scalar(255));
+                for (let y = 0; y < b.h; y++) for (let x = 0; x < b.w; x++) if (L[(b.y + y) * W + b.x + x] === b.label) one.data[y * b.w + x] = 0;
+                const sc = new cv.Mat(); cv.resize(one, sc, new cv.Size(widths[j], CHAR_H), 0, 0, cv.INTER_AREA);
+                const dst = clean.roi(new cv.Rect(ox, pad, widths[j], CHAR_H)); sc.copyTo(dst);
+                b.ox = ox; b.ow = widths[j];
+                one.delete(); sc.delete(); dst.delete();
+                ox += widths[j] + gap;
+            });
+            // Tesseract reads the bold plate font more reliably with slightly thicker strokes (tested on the samples)
+            const k3 = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(3, 3));
+            cv.erode(clean, clean, k3); k3.delete();
+            labels.delete(); stats.delete(); cents.delete();
+            return { bin, blobs, clean };
+        }
+
+        // ---------- main detection ----------
+        function detect(opts = {}) {
+            if (!src) return;
+            const t0 = performance.now();
+            const gray = new cv.Mat();
+            cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+            let cands = $('method').value === 'haar' ? detectHaar(gray) : detectMorph(gray);
+            // score every candidate by how many character-like blobs its rectified image contains
+            for (const c of cands) {
+                c.box = bbox(c.pts);
+                const plate = rectify(gray, c.pts), seg = segment(plate, $('thresh').value);
+                const n = seg.blobs.length;
+                c.nChars = n;
+                c.score = (n >= 4 && n <= 10 ? 10 - Math.abs(7.5 - n) : n / 2) + Math.min(1, c.box.w / 400);
+                plate.delete(); seg.bin.delete(); seg.clean.delete();
+            }
+            // non-maximum suppression: drop boxes overlapping a better one
+            cands.sort((a, b) => b.score - a.score);
+            candidates = [];
+            for (const c of cands) if (candidates.length < 8 && !candidates.some(k => iou(k.box, c.box) > 0.3)) candidates.push(c);
+            chosen = candidates.length ? 0 : -1;
+            const ms = performance.now() - t0;
+            gray.delete();
+            drawOverlay();
+            showPlate();
+            if (!opts.live) {
+                $('status').textContent = candidates.length ? `Detected ${candidates.length} candidate(s) in ${ms.toFixed(0)} ms` : `No plate found (${ms.toFixed(0)} ms)`;
+                $('plateText').textContent = '';
+            }
+            window.__debug = {
+                method: $('method').value, detectMs: Math.round(ms), raw: cands.length,
+                candidates: candidates.map(c => ({ box: [c.box.x, c.box.y, c.box.w, c.box.h].map(Math.round), nChars: c.nChars, score: +c.score.toFixed(2) })),
+            };
+            if (!opts.live) $('info').textContent = describe(ms, cands.length);
+        }
+        function describe(ms, raw) {
+            return [`Detector: ${$('method').value === 'haar' ? 'Haar cascade' : 'morphology + contours'} — ${raw} raw box(es), ${candidates.length} after NMS, ${ms.toFixed(0)} ms`,
+            ...candidates.map((c, i) => `  #${i + 1}${i === chosen ? ' ◀' : ''}  x=${c.box.x.toFixed(0)} y=${c.box.y.toFixed(0)} ${c.box.w.toFixed(0)}×${c.box.h.toFixed(0)}  character blobs: ${c.nChars}`),
+            truth ? `True plate: ${truth}` : ''].join('\n');
+        }
+
+        function drawOverlay() {
+            octx.clearRect(0, 0, overlay.width, overlay.height);
+            candidates.forEach((c, i) => {
+                octx.strokeStyle = i === chosen ? '#34a853' : '#fbbc04';
+                octx.lineWidth = i === chosen ? 3 : 2;
+                octx.beginPath(); c.pts.forEach(([x, y], k) => k ? octx.lineTo(x, y) : octx.moveTo(x, y)); octx.closePath(); octx.stroke();
+                octx.fillStyle = octx.strokeStyle; octx.font = '500 14px sans-serif';
+                octx.fillText(`#${i + 1}`, c.box.x, Math.max(14, c.box.y - 4));
+            });
+        }
+        overlay.addEventListener('click', e => {
+            const r = overlay.getBoundingClientRect(), x = (e.clientX - r.left) * overlay.width / r.width, y = (e.clientY - r.top) * overlay.height / r.height;
+            const i = candidates.findIndex(c => x >= c.box.x && x <= c.box.x + c.box.w && y >= c.box.y && y <= c.box.y + c.box.h);
+            if (i >= 0) { chosen = i; drawOverlay(); showPlate(); $('plateText').textContent = ''; $('info').textContent = describe(window.__debug.detectMs, window.__debug.raw); }
+        });
+
+        // Rectify + segment the chosen candidate and show the three small canvases.
+        let current = null;   // { plate, bin, clean, blobs } of the chosen candidate (kept for OCR)
+        function showPlate() {
+            if (current) { current.plate.delete(); current.bin.delete(); current.clean.delete(); current = null; }
+            const c = candidates[chosen];
+            if (!c) { ['plate', 'bin', 'chars'].forEach(id => { $(id).width = 1; $(id).height = 1; }); return; }
+            const gray = new cv.Mat(); cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+            const plate = rectify(gray, c.pts); gray.delete();
+            const seg = segment(plate, $('thresh').value);
+            current = { plate, bin: seg.bin, clean: seg.clean, blobs: seg.blobs };
+            cv.imshow('plate', plate);
+            cv.imshow('bin', seg.bin);
+            // characters: the clean OCR strip (each blob rescaled, evenly spaced) with a box around each one
+            const cc = $('chars');
+            cv.imshow(cc, seg.clean);
+            const ctx = cc.getContext('2d');
+            ctx.strokeStyle = '#4285f4';
+            seg.blobs.forEach(b => ctx.strokeRect(b.ox - 1.5, 16 - 1.5, b.ow + 3, CHAR_H + 3));
+        }
+
+        // ---------- 4. OCR (lazy-loaded Tesseract.js) ----------
+        function loadScript(url) {
+            return new Promise((res, rej) => { const s = document.createElement('script'); s.src = url; s.onload = res; s.onerror = rej; document.head.append(s); });
+        }
+        async function getWorker() {
+            if (worker) return worker;
+            $('status').textContent = 'Loading Tesseract.js…';
+            await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
+            // OEM 1 = LSTM engine. Dictionaries off: a plate is not an English word.
+            worker = await Tesseract.createWorker('eng', 1, {
+                logger: m => { if (m.status) $('status').textContent = `Tesseract: ${m.status} ${m.progress ? Math.round(m.progress * 100) + ' %' : ''}`; }
+            }, { load_system_dawg: '0', load_freq_dawg: '0' });
+            await worker.setParameters({
+                tessedit_char_whitelist: WHITELIST,
+                tessedit_pageseg_mode: Tesseract.PSM.SINGLE_LINE,   // PSM 7: treat the image as one text line
+                user_defined_dpi: '300',
+            });
+            return worker;
+        }
+        $('btnRead').addEventListener('click', async () => {
+            stopCamera();                                    // freeze the last camera frame
+            if (!current) { $('status').textContent = 'No plate candidate to read'; return; }
+            $('btnRead').disabled = true;
+            try {
+                const w = await getWorker();
+                const mode = $('ocrInput').value, c = document.createElement('canvas');
+                cv.imshow(c, mode === 'chars' ? current.clean : mode === 'bin' ? current.bin : current.plate);
+                const t0 = performance.now();
+                const { data } = await w.recognize(c);
+                const raw = data.text.toUpperCase().replace(/[^A-Z0-9]/g, '');
+                const fixed = russianSyntax(raw), text = fixed || raw;
+                const ms = performance.now() - t0;
+                // word confidence is 0 when dictionaries are off, so average the per-character confidences
+                const syms = (data.symbols || []).filter(x => /[A-Z0-9]/.test(x.text));
+                const conf = syms.length ? syms.reduce((a, x) => a + x.confidence, 0) / syms.length : data.confidence;
+                $('plateText').textContent = text || '—';
+                const acc = truth ? Math.max(0, 1 - levenshtein(text, truth) / truth.length) : null;
+                $('info').textContent = describe(window.__debug.detectMs, window.__debug.raw) +
+                    `\nOCR (${mode}): "${raw}"  mean character confidence ${conf.toFixed(0)} %  in ${ms.toFixed(0)} ms` +
+                    (syms.length ? `\n  per character: ${syms.map(x => `${x.text}:${Math.round(x.confidence)}`).join(' ')}` : '') +
+                    (fixed ? (fixed !== raw ? `\nSyntax check: fits the Russian pattern after letter/digit fixes → ${fixed}` : '\nSyntax check: fits the Russian pattern') : '') +
+                    (truth ? `\nCharacter accuracy vs ${truth}: ${(100 * acc).toFixed(0)} %` : '');
+                $('status').textContent = 'OCR done';
+                Object.assign(window.__debug, { ocrRaw: raw, ocrText: text, ocrConf: Math.round(conf), ocrMs: Math.round(ms), acc });
+            } catch (err) {
+                console.error(err); $('status').textContent = 'OCR failed: ' + (err.message || err);
+            }
+            $('btnRead').disabled = false;
+        });
+        // Syntax check, a standard ANPR post-processing step: a Russian plate is letter, 3 digits, 2 letters,
+        // 2–3 region digits, using only the 12 Cyrillic letters that look Latin (ABEKMHOPCTYX). OCR often swaps
+        // look-alikes (O/0, B/8 …), so fix them by position; return null if the text still does not fit.
+        function russianSyntax(t) {
+            if (t.length < 8 || t.length > 9) return null;
+            const toL = { 0: 'O', 8: 'B', 4: 'A', 7: 'T', 3: 'B' }, toD = { O: '0', D: '0', Q: '0', B: '8', I: '1', L: '1', T: '7', Z: '2', S: '5', A: '4', G: '6' };
+            const isL = [1, 0, 0, 0, 1, 1, 0, 0, 0];
+            const f = [...t].map((c, i) => isL[i] ? (toL[c] || c) : (toD[c] || c)).join('');
+            return /^[ABEKMHOPCTYX]\d{3}[ABEKMHOPCTYX]{2}\d{2,3}$/.test(f) ? f : null;
+        }
+        function levenshtein(a, b) {
+            const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+            for (let j = 1; j <= b.length; j++) d[0][j] = j;
+            for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+                d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+            return d[a.length][b.length];
+        }
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+
+</html>

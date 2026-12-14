@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html>
+<!-- Panorama stitching of 3 photos, minimal version. Needs images/boat1.jpg, boat2.jpg, boat3.jpg next to this file. -->
+<head>
+<meta charset="utf-8">
+<title>Panorama stitching (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    button { padding: 6px 18px; font-size: 15px; cursor: pointer; }
+    canvas { display: block; max-width: 100%; margin-top: 8px; }
+    pre { font-size: 14px; }
+</style>
+</head>
+<body>
+<canvas id="out"></canvas>
+<pre id="info">Loading OpenCV.js...</pre>
+
+<script>
+const FILES = ['images/boat1.jpg', 'images/boat2.jpg', 'images/boat3.jpg'];   // left to right; the middle one is the reference
+const loadImg = url => new Promise(r => { const i = new Image(); i.onload = () => r(i); i.src = url; });
+
+// ORB features of a gray image: key point positions + binary descriptors
+function features(img) {
+    const gray = new cv.Mat(), kp = new cv.KeyPointVector(), desc = new cv.Mat(), none = new cv.Mat(), orb = new cv.ORB(3000);
+    cv.cvtColor(img, gray, cv.COLOR_RGBA2GRAY);
+    orb.detectAndCompute(gray, none, kp, desc);
+    const pts = [];
+    for (let i = 0; i < kp.size(); i++) pts.push(kp.get(i).pt);
+    [gray, kp, none, orb].forEach(m => m.delete());
+    return { pts, desc };
+}
+
+// Homography that maps photo a onto photo b (3x3 Mat, CV_64F)
+function homography(a, b) {
+    // 2. match descriptors (Hamming distance), keep a match only if it is clearly better than the 2nd best (ratio test)
+    const matcher = new cv.BFMatcher(cv.NORM_HAMMING, false), knn = new cv.DMatchVectorVector();
+    matcher.knnMatch(a.desc, b.desc, knn, 2);
+    const from = [], to = [];
+    for (let i = 0; i < knn.size(); i++) {
+        const m = knn.get(i);
+        if (m.size() === 2 && m.get(0).distance < 0.75 * m.get(1).distance) {
+            const p = a.pts[m.get(0).queryIdx], q = b.pts[m.get(0).trainIdx];
+            from.push(p.x, p.y); to.push(q.x, q.y);
+        }
+        m.delete();
+    }
+    knn.delete(); matcher.delete();
+    // 3. RANSAC homography: the 3x3 perspective transform most matches agree on (3 px tolerance)
+    const fm = cv.matFromArray(from.length / 2, 1, cv.CV_32FC2, from), tm = cv.matFromArray(to.length / 2, 1, cv.CV_32FC2, to);
+    const H = cv.findHomography(fm, tm, cv.RANSAC, 3);
+    fm.delete(); tm.delete();
+    return H;
+}
+
+var Module = { onRuntimeInitialized: async () => {
+    // 1. load the photos and find ORB features in each
+    const imgs = [];
+    for (const f of FILES) imgs.push(cv.imread(await loadImg(f)));   // a fresh Image() is not CSS-scaled: natural size
+    const feats = imgs.map(features);
+    const ref = 1, w = imgs[0].cols, h = imgs[0].rows;
+    const Hs = imgs.map((_, i) => i === ref ? cv.matFromArray(3, 3, cv.CV_64F, [1, 0, 0, 0, 1, 0, 0, 0, 1]) : homography(feats[i], feats[ref]));
+    feats.forEach(f => f.desc.delete());
+
+    // 4. size of the panorama: where do the corners of every photo land in the reference frame?
+    let minX = 0, minY = 0, maxX = w, maxY = h;
+    Hs.forEach(H => {
+        const c = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, h, 0, h]), d = new cv.Mat();
+        cv.perspectiveTransform(c, d, H);
+        for (let k = 0; k < 4; k++) {
+            minX = Math.min(minX, d.data32F[2 * k]); maxX = Math.max(maxX, d.data32F[2 * k]);
+            minY = Math.min(minY, d.data32F[2 * k + 1]); maxY = Math.max(maxY, d.data32F[2 * k + 1]);
+        }
+        c.delete(); d.delete();
+    });
+    const W = Math.ceil(maxX - minX), Hh = Math.ceil(maxY - minY), size = new cv.Size(W, Hh);
+    const T = cv.matFromArray(3, 3, cv.CV_64F, [1, 0, -minX, 0, 1, -minY, 0, 0, 1]);   // shift so nothing is negative
+
+    // 5. warp every photo (and an all-white mask of it) onto the panorama canvas, then
+    // 6. feather blend: weight = distance to the photo's border, result = sum(weight * photo) / sum(weight)
+    const acc = new Float32Array(W * Hh * 3), wsum = new Float32Array(W * Hh);
+    const warped = new cv.Mat(), mask = new cv.Mat(), dist = new cv.Mat(), M = new cv.Mat(), noC = new cv.Mat();
+    const white = new cv.Mat(h, w, cv.CV_8UC1, new cv.Scalar(255));
+    imgs.forEach((img, i) => {
+        cv.gemm(T, Hs[i], 1, noC, 0, M);                             // M = T * H  (noC: the unused "+ C" term)
+        cv.warpPerspective(img, warped, M, size);
+        cv.warpPerspective(white, mask, M, size, cv.INTER_NEAREST);
+        cv.distanceTransform(mask, dist, cv.DIST_L2, 3);
+        const d = dist.data32F, p = warped.data;
+        for (let k = 0; k < W * Hh; k++) if (d[k] > 0) {
+            for (let ch = 0; ch < 3; ch++) acc[3 * k + ch] += d[k] * p[4 * k + ch];
+            wsum[k] += d[k];
+        }
+    });
+    const pano = new cv.Mat(Hh, W, cv.CV_8UC4, new cv.Scalar(0, 0, 0, 255));
+    for (let k = 0; k < W * Hh; k++) if (wsum[k] > 0) for (let ch = 0; ch < 3; ch++) pano.data[4 * k + ch] = acc[3 * k + ch] / wsum[k];
+    cv.imshow('out', pano);
+    document.getElementById('info').textContent = `Panorama ${W} x ${Hh} px from ${imgs.length} photos`;
+    [...imgs, ...Hs, T, warped, mask, dist, M, noC, white, pano].forEach(m => m.delete());
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

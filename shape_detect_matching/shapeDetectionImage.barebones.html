@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html>
+<!-- Shape detection, minimal version. Needs shapes_sheet.jpg next to this file. -->
+<head><meta charset="utf-8"><title>Shape detection (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="img" src="shapes_sheet.jpg" hidden>
+<p id="info"></p>
+<canvas id="out"></canvas>
+
+<script>
+const NAMES = { 3: 'triangle', 4: 'rectangle', 5: 'pentagon', 6: 'hexagon', 7: 'heptagon', 8: 'octagon' };
+const MIN_AREA = 2000, MAX_AREA = 20000;   // ignore specks and the page itself
+
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));   // wait for the image
+    const src = cv.imread('img');
+    const gray = new cv.Mat(), bin = new cv.Mat(), hierarchy = new cv.Mat(), contours = new cv.MatVector();
+
+    // 1. grayscale, then threshold: near-white paper -> white (255), every shape -> black (0).
+    //    (cv.THRESH_OTSU picks the level automatically, but here it would count the light yellow triangle as paper.)
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    cv.threshold(gray, bin, 220, 255, cv.THRESH_BINARY);
+
+    // 2. outlines of the white regions. RETR_CCOMP also returns holes: a dark filled shape is a hole in
+    //    the white paper, the white inside of an outlined shape is a region of its own.
+    cv.findContours(bin, contours, hierarchy, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE);
+
+    const found = [], centres = [];
+    for (let i = 0; i < contours.size(); i++) {
+        const c = contours.get(i);                       // get() returns a new handle: delete it below
+        const area = cv.contourArea(c);
+        const m = cv.moments(c), cx = m.m10 / m.m00, cy = m.m01 / m.m00;
+        // an outlined shape gives two contours (outside and inside of the line): keep one per centre
+        if (area > MIN_AREA && area < MAX_AREA && !centres.some(([x, y]) => Math.hypot(x - cx, y - cy) < 15)) {
+            centres.push([cx, cy]);
+            // 3. simplify the outline to a polygon; tolerance = 1% of its perimeter
+            const approx = new cv.Mat();
+            cv.approxPolyDP(c, approx, 0.01 * cv.arcLength(c, true), true);
+            // 4. the number of corners names the shape; many corners = a circle
+            let name = NAMES[approx.rows] || 'circle';
+            const r = cv.boundingRect(approx);                // a rectangle with equal sides is a square
+            if (approx.rows === 4 && Math.abs(r.width / r.height - 1) < 0.05) name = 'square';
+            cv.drawContours(src, contours, i, [52, 168, 83, 255], 2);
+            cv.putText(src, name, new cv.Point(cx - 4 * name.length, cy), cv.FONT_HERSHEY_SIMPLEX, 0.5, [234, 67, 53, 255], 2);
+            found.push(name);
+            approx.delete();
+        }
+        c.delete();
+    }
+    cv.imshow('out', src);
+    document.getElementById('info').textContent = `${found.length} shapes: ${found.join(', ')}`;
+    [src, gray, bin, hierarchy, contours].forEach(m => m.delete());   // 5. free everything
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

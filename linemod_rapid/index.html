@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Detect with LINEMOD, track with RAPID · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        [hidden] { display: none !important; }
+        .legend span { display: inline-flex; align-items: center; gap: 6px; margin-right: 14px; }
+        .legend i { width: 18px; height: 3px; border-radius: 2px; display: inline-block; }
+        #timeline { width: 640px; height: 46px; }
+        #tmpl { width: 240px; height: 180px; }
+        .card ul { margin: 6px 0; padding-left: 20px; }
+        table.res { border-collapse: collapse; font-size: 14px; margin: 8px 0; }
+        table.res td, table.res th { padding: 3px 14px 3px 0; text-align: left; font-weight: 400; }
+        table.res th { color: var(--on-surface-variant); }
+    </style>
+    <script type="importmap">
+        { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+    </script>
+</head>
+<body>
+    <h1>Detect with LINEMOD, track with RAPID</h1>
+    <p class="lead">
+        The classic recipe for texture-poor 3D objects: a <b>detector</b> that needs no initial pose and a fast local
+        <b>tracker</b>. LINEMOD (Hinterstoisser et al., here its colour-gradient part "LINE" from opencv_contrib <code>rgbd</code>)
+        compares the gradient orientations of the camera image with templates rendered from many known viewpoints, so the
+        best template gives a coarse 6-DoF pose. RAPID/OLS (contrib <code>rapid</code>) refines that pose on the object's
+        outline and then tracks it frame by frame. When the tracker reports a loss, LINEMOD finds the object again.
+    </p>
+    <span id="status">Loading OpenCV.js (11 MB)…</span>
+
+    <div class="toolbar">
+        <button id="play" disabled>Play sample</button>
+        <button id="stepBtn" class="outlined" disabled>Step</button>
+        <button id="restart" class="outlined" disabled>Restart</button>
+        <label>Method
+            <select id="method">
+                <option value="lm+ols" selected>LINEMOD + OLS (re-detect on loss)</option>
+                <option value="ols">OLS only (LINEMOD at frame 0, no re-detection)</option>
+                <option value="lm">LINEMOD every frame (no tracking)</option>
+            </select>
+        </label>
+        <label>Templates
+            <select id="density">
+                <option value="72">72 (fast)</option>
+                <option value="324" selected>324</option>
+                <option value="648">648 (dense)</option>
+            </select>
+        </label>
+        <label title="LINEMOD similarity (%) a match needs">Threshold <input id="thr" type="range" min="60" max="95" value="80"><span id="thrVal">80 %</span></label>
+    </div>
+    <div class="toolbar">
+        <button id="showQ" class="outlined">Show what LINE sees</button>
+        <label><input type="checkbox" id="showFeat" checked> Template features</label>
+    </div>
+
+    <div class="row">
+        <figure>
+            <canvas id="view" width="640" height="480"></canvas>
+            <figcaption class="legend">
+                <span><i style="background:#ff4081"></i>LINEMOD coarse pose</span>
+                <span><i style="background:#ffd600"></i>tracked pose (OLS)</span>
+                <span><i style="background:#00e5ff"></i>template features at the match</span>
+                <span><i style="background:#ffffff"></i>hand-checked corners</span>
+            </figcaption>
+            <canvas id="timeline" width="640" height="46"></canvas>
+            <figcaption>Per frame: <span style="color:#1e8e3e">■</span> tracked &nbsp;<span style="color:#e37400">■</span> (re-)detected by LINEMOD &nbsp;<span style="color:#d93025">■</span> no pose</figcaption>
+        </figure>
+        <figure>
+            <canvas id="tmpl" width="240" height="180"></canvas>
+            <figcaption id="tmplCaption">Best template (rendered offline view with a known pose)</figcaption>
+        </figure>
+    </div>
+    <pre id="info"></pre>
+    <div id="results"></div>
+
+    <div class="card">
+        <h3>How it works</h3>
+        <ul>
+            <li><b>Templates:</b> three.js renders the box model (<code>box.ply</code>, the lid texture from the reference photo,
+                plain yellow sides) on black from many viewpoints: camera elevations of 30-70° above the lid, the full circle
+                of azimuths, a few in-plane rotations and distances. Each render with its alpha mask goes into
+                <code>LinemodJS.addTemplate</code>, which keeps the 63 strongest gradient orientations inside the mask (mostly the
+                silhouette and the lid's frame) and remembers the pose it was rendered from.</li>
+            <li><b>Detection:</b> <code>LinemodJS.match</code> spreads the quantized gradient orientations of the frame and scores every
+                template at every position (response maps, two pyramid levels). A match at pixel offset (dx, dy) from where the
+                template was rendered means the same view, seen through a slightly rotated camera: the template pose is rotated
+                so its centre lies on the viewing ray through the shifted centre.</li>
+            <li><b>Verification + refinement:</b> the best matches are refined with <code>rapid_Rapid.compute</code> (edge search along
+                the outline) and kept only if the outline then sits on strong edges (edge support, as on the RAPID page). The printed
+                box has edges everywhere, so that alone accepted wrong poses: each refined pose and its 180° turn about the lid's
+                normal are also rendered with three.js and compared with the frame (brightness correlation inside the box's mask);
+                the better of the two is kept if its correlation is at least 0.3.</li>
+            <li><b>Tracking:</b> OLS (<code>rapid_OLSTracker</code>) follows the outline frame by frame; 4 frames with poor edge support
+                = lost, and the next frame goes back to detection.</li>
+            <li><b>Limitations:</b> LINEMOD is not scale or rotation invariant: it only finds views close to a template (here: the
+                lid towards the camera, 50-75 cm away). The box is nearly symmetric, so a silhouette match can be flipped by 180° (the lid's
+                printed frame and the appearance check decide, but not always). Synthetic renders are not real photos (no blur, different colours); a hand on the box
+                removes part of the outline. The templates are rendered with the sample video's focal length (650 px); for another camera,
+                re-render them with its intrinsics. Rendering the templates takes a few seconds at start.</li>
+        </ul>
+        <h3>Measured on the sample video (454 frames, 324 templates unless noted; timings from one desktop Mac)</h3>
+        <table>
+            <tr><th>Method</th><th>Frames with a pose</th><th>Losses / recoveries</th><th>Hand-checked corner error (11 frames)</th></tr>
+            <tr><td>RAPID/OLS alone, started from LINEMOD at frame 0</td><td>113</td><td>1 (frame 113) / 0</td><td>0: 11.3, 45: 6.5, 90: 9.3 px, then no pose</td></tr>
+            <tr><td>LINEMOD + OLS</td><td>356</td><td>2 (117, 223) / 2 (214, 224)</td><td>mean 8.9 px on the 9 frames with a pose; none at 135, 180</td></tr>
+            <tr><td>LINEMOD every frame (no tracking)</td><td>225</td><td>-</td><td>mean 15.1 px on 5 frames</td></tr>
+            <tr><td>LINEMOD + OLS, 72 templates</td><td>293 (first at frame 3)</td><td>1 / 1 (frame 271)</td><td>mean 8.3 px on 7 frames</td></tr>
+            <tr><td>LINEMOD + OLS, 648 templates</td><td>415</td><td>1 / 1</td><td><b>wrong pose held</b> around frames 115-180 (407 px at frame 135)</td></tr>
+        </table>
+        <p>Speed (one detection = LINEMOD match + up to 8 RAPID refinements + appearance checks): 72 templates: match 22 ms,
+            detection 99 ms, build 2.2 s; 324: 24 ms / 102 ms / 9 s; 648: 28 ms / 110 ms / 20 s. OLS tracking: 2.3 ms per frame.
+            Between frames 115 and 215 the box is close to the camera, partly outside the image and held by a hand: no template
+            covers those views, which is where every method loses it. More templates found more frames there, but also accepted
+            a wrong pose: the appearance check is not a guarantee.</p>
+        <p>Video and box model: OpenCV <code>real_time_pose_estimation</code> sample (Apache-2.0). LINEMOD: S. Hinterstoisser et al.,
+            "Gradient Response Maps for Real-Time Detection of Texture-Less Objects", TPAMI 2012; opencv_contrib implementation
+            (BSD, Willow Garage). <code>LinemodJS</code> is a small wrapper compiled into this page's custom OpenCV.js build
+            (see <a href="../custom_opencv_build/README.md">custom_opencv_build</a>).</p>
+    </div>
+
+    <script src="../rapid_3d_tracking/opencv_rapid.js"></script>
+    <script type="module">
+    /* ------------------------------------------------------------------------------------------------
+     * Pipeline
+     *   0. offline (at start-up): render the box model with three.js from N known poses (R, t), and give each
+     *      render + its mask to LinemodJS.addTemplate -> template id -> pose
+     *   per frame of the sample video (640x480, f = 650 px):
+     *   1. no pose yet (start / lost): LinemodJS.match(frame) -> best templates and their positions
+     *      -> coarse pose per match (template pose rotated onto the matched position)
+     *      -> refine each with rapid_Rapid.compute, keep the one whose outline sits best on image edges
+     *   2. pose: rapid_OLSTracker.compute(frame, ...) updates rvec/tvec; edge support decides "lost"
+     *   3. draw: wireframe (projectPoints + rapid_drawWireframe), template features, timeline
+     * Poses: OpenCV camera coordinates (x right, y down, z forward), model units cm (box.ply).
+     * Custom OpenCV.js build: `cv` is a Promise (cv = await cv).
+     * ------------------------------------------------------------------------------------------------ */
+    import * as THREE from 'three';
+
+    const $ = id => document.getElementById(id);
+    const W = 640, H = 480, F = 650, CX = (W - 1) / 2, CY = (H - 1) / 2;
+    const VIDEO = {
+        url: '../assets/video/box.mp4', ply: '../assets/video/box.ply', lid: '../image_tracking/box_top.jpg', fps: 30000 / 1001, frames: 454,
+        // hand-checked silhouette corners (vertex index of box.ply -> pixel), same as rapid_3d_tracking/index.html
+        annotations: {0:{2:[376,15],3:[593,68],4:[302,165],5:[553,241]},45:{2:[366,15],3:[585,68],4:[302,165],5:[549,238]},90:{2:[347,24],3:[559,73],4:[262,167],5:[501,239]},135:{2:[295,42],3:[512,104],4:[156,187],5:[386,293],7:[497,185]},180:{2:[252,50],3:[477,86],4:[146,213],5:[395,283],7:[474,156]},225:{0:[236,124],1:[538,180],3:[549,80],4:[250,207],5:[513,259]},270:{3:[511,168],4:[206,267],5:[453,348]},315:{0:[136,195],3:[485,179],4:[154,269],5:[401,363]},360:{0:[280,188],3:[569,141],4:[282,257],5:[553,313]},405:{0:[304,140],1:[575,161],3:[540,91],4:[312,211],5:[557,241]},450:{0:[296,157],1:[562,172],2:[334,82],3:[531,99],4:[302,215],5:[553,241]}},
+    };
+    const NUM = 64, LEN = 20;   // RAPID: control points, search radius (px)
+    let cv;
+
+    // ---------- small 3x3 helpers (row-major arrays of 9) ----------
+    const mul = (A, B) => { const C = new Array(9).fill(0);
+        for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) for (let k = 0; k < 3; k++) C[3 * i + j] += A[3 * i + k] * B[3 * k + j];
+        return C; };
+    const mulv = (R, v) => [0, 1, 2].map(i => R[3 * i] * v[0] + R[3 * i + 1] * v[1] + R[3 * i + 2] * v[2]);
+    const norm = v => { const n = Math.hypot(...v); return v.map(x => x / n); };
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    function axisAngle(axis, a) { // Rodrigues formula
+        const [x, y, z] = norm(axis), c = Math.cos(a), s = Math.sin(a), C = 1 - c;
+        return [c + x * x * C, x * y * C - z * s, x * z * C + y * s, y * x * C + z * s, c + y * y * C, y * z * C - x * s, z * x * C - y * s, z * y * C + x * s, c + z * z * C];
+    }
+    const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : NaN;
+    // yield to the browser (a message, not setTimeout: background tabs slow timers down to 1 per second)
+    const yieldNow = () => new Promise(r => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); });
+
+    // ---------- the box model (box.ply, cm): vertices + triangles wound outwards (as on the RAPID page) ----------
+    function fixWinding(verts, tris) {
+        const c = [0, 1, 2].map(k => verts.reduce((s, v) => s + v[k], 0) / verts.length);
+        return tris.map(t => {
+            const [p, q, r] = t.map(i => verts[i]);
+            const n = cross([0, 1, 2].map(k => q[k] - p[k]), [0, 1, 2].map(k => r[k] - p[k]));
+            const out = [0, 1, 2].reduce((s, k) => s + n[k] * ((p[k] + q[k] + r[k]) / 3 - c[k]), 0);
+            return out < 0 ? [t[0], t[2], t[1]] : t.slice();
+        });
+    }
+    function parsePly(text) {
+        const lines = text.split('\n').map(l => l.trim());
+        let nv = 0, nf = 0, i = 0;
+        for (; lines[i] !== 'end_header'; i++) { const m = lines[i].match(/^element (vertex|face) (\d+)/); if (m) m[1] === 'vertex' ? nv = +m[2] : nf = +m[2]; }
+        const verts = lines.slice(i + 1, i + 1 + nv).map(l => l.split(/\s+/).slice(0, 3).map(Number));
+        const tris = lines.slice(i + 1 + nv, i + 1 + nv + nf).map(l => l.split(/\s+/).slice(1, 4).map(Number));
+        return { verts, tris: fixWinding(verts, tris) };
+    }
+
+    // ---------- state ----------
+    const S = {
+        running: false, frame: 0, method: 'lm+ols', mesh: null, centre: null,
+        pose: false, lost: true, recoveredAt: [], lowQ: 0, states: [], losses: 0, recoveries: 0, detections: 0, annErr: {},
+        msMatch: [], msTrack: [], msDetect: [], lastMatch: null, templates: [], lm: null, showQ: false,
+    };
+    let K, dist0, rvec, tvec, pts3d, tris, ols, refiner, termCrit, refineCrit;
+    let frameRGBA, frameBGR, frameT, disp, p2, c2, c3, bundle, locs, qcols, qresp;
+    let grabCtx, vid;
+
+    // ================= 0. templates rendered with three.js =================
+    let renderer, scene, camera3, boxGroup, readCtx;
+    async function initThree() {
+        renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+        renderer.setPixelRatio(1); renderer.setSize(W, H, false); renderer.setClearColor(0x000000, 0);
+        scene = new THREE.Scene();
+        scene.add(new THREE.AmbientLight(0xffffff, 1.6));
+        const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(0.3, 0.6, 1); scene.add(sun); // from behind the camera
+        // OpenCV intrinsics -> three.js projection (camera at the origin looking down -z, image y down = GL y up)
+        camera3 = new THREE.PerspectiveCamera(); camera3.matrixAutoUpdate = false;
+        const n = 1, f = 1000;
+        camera3.projectionMatrix.set(2 * F / W, 0, 1 - 2 * (CX + 0.5) / W, 0, 0, 2 * F / H, 2 * (CY + 0.5) / H - 1, 0,
+            0, 0, -(f + n) / (f - n), -2 * f * n / (f - n), 0, 0, -1, 0);
+        camera3.projectionMatrixInverse.copy(camera3.projectionMatrix).invert();
+        // box.ply: x 0..18.9, y 0..25.8, z 0..7.5 cm; the printed lid is the z = 0 face
+        const [sx, sy, sz] = [0, 1, 2].map(k => Math.max(...S.mesh.verts.map(v => v[k])));
+        const lidTex = await new THREE.TextureLoader().loadAsync(VIDEO.lid); lidTex.colorSpace = THREE.SRGBColorSpace;
+        const box = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), new THREE.MeshLambertMaterial({ color: 0xe0a81c }));
+        box.position.set(sx / 2, sy / 2, sz / 2);
+        // lid quad: texture left->right along +y (long edge), texture top at x = 18.9
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, -0.01, 0, sy, -0.01, sx, sy, -0.01, sx, 0, -0.01], 3));
+        g.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+        g.setIndex([0, 1, 2, 0, 2, 3]); g.computeVertexNormals();
+        const lid = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ map: lidTex, side: THREE.DoubleSide }));
+        boxGroup = new THREE.Group(); boxGroup.matrixAutoUpdate = false; boxGroup.add(box, lid); scene.add(boxGroup);
+        const rc = document.createElement('canvas'); rc.width = W; rc.height = H; readCtx = rc.getContext('2d', { willReadFrequently: true });
+    }
+    function renderPose(R, t) { // OpenCV pose -> three.js: flip y and z of the camera frame
+        boxGroup.matrix.set(R[0], R[1], R[2], t[0], -R[3], -R[4], -R[5], -t[1], -R[6], -R[7], -R[8], -t[2], 0, 0, 0, 1);
+        boxGroup.matrixWorldNeedsUpdate = true;
+        renderer.render(scene, camera3);
+        readCtx.clearRect(0, 0, W, H); readCtx.drawImage(renderer.domElement, 0, 0);
+        return readCtx.getImageData(0, 0, W, H);
+    }
+    // A viewpoint: the camera looks at the box centre from `elev` degrees off the lid's normal, at azimuth `azim`
+    // around it, rotated by `roll` about its optical axis, from distance Z (cm). Returns the object -> camera pose.
+    function viewPose(elev, azim, roll, Z) {
+        const d2r = Math.PI / 180, nrm = [0, 0, -1];      // outward normal of the lid (z = 0 face)
+        // direction from the box to the camera, in box coordinates
+        const e = elev * d2r, a = azim * d2r;
+        const dir = norm([Math.sin(e) * Math.cos(a), Math.sin(e) * Math.sin(a), -Math.cos(e)]);
+        const zc = dir.map(v => -v);                          // camera forward axis (towards the box)
+        let xc = cross(zc, nrm); if (Math.hypot(...xc) < 1e-6) xc = [1, 0, 0]; xc = norm(xc);
+        const yc = cross(zc, xc);                             // image "down" = away from the lid normal (lid towards the top of the image)
+        let R = [...xc, ...yc, ...zc];                        // rows: camera axes in box coordinates
+        R = mul(axisAngle([0, 0, 1], roll * d2r), R);         // in-plane rotation
+        const tc = mulv(R, S.centre);
+        return { R, t: [-tc[0], -tc[1], Z - tc[2]] };         // the box centre lands on the optical axis at depth Z
+    }
+    const DENSITY = { // elevations x azimuth step x in-plane rolls x distances (cm)
+        72: { elev: [35, 55, 70], azStep: 30, roll: [0], Z: [56, 70] },
+        324: { elev: [35, 50, 65], azStep: 20, roll: [-12, 0, 12], Z: [56, 70] },
+        648: { elev: [30, 45, 60, 72], azStep: 20, roll: [-12, 0, 12], Z: [52, 62, 74] },
+    };
+    async function buildTemplates(n) {
+        const cfg = DENSITY[n], t0 = performance.now();
+        if (S.lm) S.lm.delete();
+        S.lm = new cv.LinemodJS(10, 63, 55, 5, 8);   // = getDefaultLINE(): colour gradients, 63 features, T = {5, 8}
+        S.templates = [];
+        const poses = [];
+        for (const Z of cfg.Z) for (const elev of cfg.elev) for (let az = 0; az < 360; az += cfg.azStep) for (const roll of cfg.roll) poses.push({ ...viewPose(elev, az, roll, Z), elev, az, roll, Z });
+        const rgba = new cv.Mat(H, W, cv.CV_8UC4), mask = new cv.Mat(H, W, cv.CV_8UC1);
+        for (const [i, p] of poses.entries()) {
+            const img = renderPose(p.R, p.t);
+            rgba.data.set(img.data);
+            let x0 = W, y0 = H, x1 = -1, y1 = -1;
+            for (let k = 0, j = 3; k < W * H; k++, j += 4) { const on = img.data[j] > 127; mask.data[k] = on ? 255 : 0;
+                if (on) { const x = k % W, y = (k / W) | 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } }
+            // LinemodJS.match() returns nothing at all while any template is bigger than the image minus its
+            // padding multiple (80 px for T = 5, 8): skip views that close
+            if (x1 < 0 || x1 - x0 + 8 > W - S.lm.paddingMultiple() || y1 - y0 + 8 > H - S.lm.paddingMultiple()) continue;
+            // only the object's neighbourhood: addTemplate's cost grows with the image size
+            const rect = new cv.Rect(Math.max(0, x0 - 16), Math.max(0, y0 - 16), 0, 0);
+            rect.width = Math.min(W, x1 + 17) - rect.x; rect.height = Math.min(H, y1 + 17) - rect.y;
+            const ri = rgba.roi(rect), rm = mask.roi(rect);
+            const id = S.lm.addTemplate(ri, rm, 'box');
+            ri.delete(); rm.delete();
+            if (id >= 0) {
+                const info = S.lm.getTemplateInfo('box', id), b = info.data32F;
+                S.templates[id] = { ...p, bbX: rect.x + b[0], bbY: rect.y + b[1], bbW: b[2], bbH: b[3], nFeat: b[4] };
+                info.delete();
+            }
+            if (i % 12 === 0) { $('status').textContent = `Rendering templates ${i + 1} / ${poses.length}…`; await yieldNow(); }
+        }
+        rgba.delete(); mask.delete();
+        S.buildMs = performance.now() - t0;
+        $('status').textContent = 'OpenCV.js is ready';
+        return { templates: S.lm.numTemplates(), ms: Math.round(S.buildMs) };
+    }
+
+    // ================= video (Play: real time; Step and bench: frame by frame by seeking) =================
+    async function loadVideo() {
+        const blob = await fetch(VIDEO.url).then(r => r.blob());
+        vid = document.createElement('video'); vid.muted = true; vid.playsInline = true; vid.preload = 'auto'; vid.src = URL.createObjectURL(blob);
+        await new Promise((ok, fail) => { vid.onloadeddata = ok; vid.onerror = () => fail(new Error('cannot decode the video')); });
+    }
+    // live = true: use whatever frame the playing video shows (Play). Otherwise seek to frame k (Step and bench:
+    // deterministic, but a seek costs about 30 ms, so seeking every frame plays the clip at half speed or less).
+    async function grabFrame(k, live) {
+        const target = (k + 0.5) / VIDEO.fps;
+        if (!live && Math.abs(vid.currentTime - target) > 1e-3) await new Promise(ok => {
+            const timer = setTimeout(ok, 2000);   // a seek in a background tab can stall
+            vid.addEventListener('seeked', () => { clearTimeout(timer); ok(); }, { once: true });
+            vid.currentTime = target;
+        });
+        grabCtx.drawImage(vid, 0, 0, W, H);
+        frameRGBA.data.set(grabCtx.getImageData(0, 0, W, H).data);
+        cv.cvtColor(frameRGBA, frameBGR, cv.COLOR_RGBA2BGR);     // the trackers expect BGR
+        cv.GaussianBlur(frameBGR, frameT, new cv.Size(5, 5), 0);  // hides fine print that RAPID would take for edges
+        frameRGBA.copyTo(disp);
+    }
+
+    // ================= pose helpers (as on the RAPID page) =================
+    const getPose = () => ({ r: Array.from(rvec.data64F), t: Array.from(tvec.data64F) });
+    const setPose = p => { rvec.data64F.set(p.r); tvec.data64F.set(p.t); };
+    function setPoseRt(R, t) { const m = cv.matFromArray(3, 3, cv.CV_64F, R); cv.Rodrigues(m, rvec); m.delete(); tvec.data64F.set(t); }
+    function projectVerts() { cv.projectPoints(pts3d, rvec, tvec, K, dist0, p2); return p2.data32F; }
+    function poseInView() { // compute() aborts in this build when the outline is not in the image
+        const R = new cv.Mat(); cv.Rodrigues(rvec, R); const r = Array.from(R.data64F); R.delete();
+        const t = tvec.data64F;
+        for (const v of S.mesh.verts) if (mulv(r, v)[2] + t[2] < 5) return false;
+        const a = projectVerts();
+        if (!Array.from(a).every(v => Math.abs(v) < 1e4)) return false;
+        const hull = new cv.Mat(); cv.convexHull(p2, hull);
+        let inside = 0;
+        for (let i = 0; i < hull.rows; i++) { const x = hull.data32F[2 * i], y = hull.data32F[2 * i + 1]; if (x > 1 && x < W - 2 && y > 1 && y < H - 2) inside++; }
+        hull.delete();
+        return inside >= 2;
+    }
+    function edgeQuality() { // share of control points with a strong edge on their search line + RMS distance of that edge
+        if (!poseInView()) return null;
+        try {
+            cv.rapid_extractControlPoints(NUM, LEN, pts3d, rvec, tvec, K, new cv.Size(W, H), tris, c2, c3);
+            if (c2.rows < 3) return null;
+            cv.rapid_extractLineBundle(LEN, c2, frameT, bundle, locs);
+            cv.rapid_findCorrespondencies(bundle, qcols, qresp);
+        } catch (e) { return null; }
+        let n = 0, ss = 0;
+        for (let i = 0; i < qcols.rows; i++) if (qresp.data[i] > 20) { n++; const d = qcols.data32S[i] - LEN; ss += d * d; }
+        return { support: n / NUM, rmsd: Math.sqrt(ss / Math.max(1, n)) };
+    }
+    const goodQ = q => q && q.support >= 0.75 && q.rmsd <= 0.6 * LEN;
+
+    // ================= 1. detection: LINEMOD match -> coarse pose -> RAPID refinement -> verification =================
+    function coarsePose(x, y, tid) {
+        const T = S.templates[tid];
+        // the template's box centre was rendered on the principal point; in the frame it sits shifted by (dx, dy)
+        const u = CX + (x - T.bbX), v = CY + (y - T.bbY);
+        // same view through a camera rotated so the optical axis goes through (u, v): rotate the pose by R_ray
+        const ray = norm([(u - CX) / F, (v - CY) / F, 1]);
+        const axis = cross([0, 0, 1], ray), ang = Math.acos(Math.min(1, ray[2]));
+        const Rr = ang < 1e-9 ? [1, 0, 0, 0, 1, 0, 0, 0, 1] : axisAngle(axis, ang);
+        return { R: mul(Rr, T.R), t: mulv(Rr, T.t) };
+    }
+    // Verification: after refinement, the outline must sit on image edges (edge support) AND the rendered box must
+    // look like the frame inside its silhouette (correlation of brightness, which also tells the box from its
+    // half-turned twin: the outline of a cuboid is the same after a half turn about the lid's normal).
+    function detect() {
+        const t0 = performance.now();
+        const m = S.lm.match(frameRGBA, +$('thr').value, 8);    // rows: [x, y, similarity, templateId, classIndex]
+        S.msMatch.push(performance.now() - t0);
+        const cands = [];
+        for (let i = 0; i < m.rows; i++) {
+            const [x, y, sim, tid] = m.data32F.slice(5 * i, 5 * i + 4);
+            const c = coarsePose(x, y, tid);
+            setPoseRt(c.R, c.t);
+            if (!poseInView()) continue;
+            const coarse = getPose();
+            // refine on the outline: RAPID iterations with a wide, then the normal search radius
+            try {
+                refiner.clearState();
+                refiner.compute(frameT, NUM, 30, K, rvec, tvec, refineCrit);
+                if (poseInView()) refiner.compute(frameT, NUM, LEN, K, rvec, tvec, refineCrit);
+            } catch (e) { continue; }
+            const q = edgeQuality();
+            if (!goodQ(q)) { cands.push({ q, x, y, sim, tid, coarse, ncc: -1 }); continue; }
+            const flip = halfTurn(poseToRt());
+            const ncc = appearanceScore(flip.R0, flip.t0), nccFlip = appearanceScore(flip.R, flip.t);
+            const pose = nccFlip > ncc ? flip : null;
+            if (pose) setPoseRt(pose.R, pose.t);
+            cands.push({ q, x, y, sim, tid, coarse, ncc: Math.max(ncc, nccFlip), nccOther: Math.min(ncc, nccFlip), flipped: !!pose, pose: getPose() });
+        }
+        m.delete();
+        cands.sort((a, b) => b.ncc - a.ncc);
+        S.lastCandidates = cands.map(c => ({ tid: c.tid, sim: +c.sim.toFixed(0), support: c.q ? +c.q.support.toFixed(2) : null, ncc: +c.ncc.toFixed(2), flipped: c.flipped }));
+        const best = cands[0] || null;
+        S.msDetect.push(performance.now() - t0);
+        S.lastMatch = best;
+        if (best && best.pose && best.ncc >= NCC_MIN) { setPose(best.pose); return best; }
+        return null;
+    }
+    const NCC_MIN = 0.3;   // minimum brightness correlation between the rendered box and the frame
+    function poseToRt() { const R = new cv.Mat(); cv.Rodrigues(rvec, R); const r = Array.from(R.data64F); R.delete(); return { R: r, t: Array.from(tvec.data64F) }; }
+    function halfTurn({ R, t }) { // the pose turned by 180° about the lid normal through the box centre
+        const Rz = [-1, 0, 0, 0, -1, 0, 0, 0, 1], c = S.centre;
+        const Rf = mul(R, Rz), Rc = mulv(R, c), Rfc = mulv(Rf, c);
+        return { R: Rf, t: [0, 1, 2].map(i => t[i] + Rc[i] - Rfc[i]), R0: R, t0: t };
+    }
+    function appearanceScore(R, t) { // normalised cross-correlation of brightness inside the rendered silhouette
+        const img = renderPose(R, t).data, fr = frameRGBA.data;
+        let n = 0, sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+        for (let j = 0; j < img.length; j += 4) {
+            if (img[j + 3] < 128) continue;
+            const a = img[j] + img[j + 1] + img[j + 2], b = fr[j] + fr[j + 1] + fr[j + 2];
+            n++; sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b;
+        }
+        if (n < 100) return -1;
+        const va = saa - sa * sa / n, vb = sbb - sb * sb / n;
+        return (sab - sa * sb / n) / Math.sqrt(Math.max(1e-9, va * vb));
+    }
+
+    // ================= drawing =================
+    const RGBA = (r, g, b) => new cv.Scalar(r, g, b, 255);
+    function drawWire(color, pose) {
+        if (pose) setPose(pose);
+        projectVerts(); cv.rapid_drawWireframe(disp, p2, tris, color, cv.LINE_AA, true);
+    }
+    function drawFeatures(match) {
+        if (!$('showFeat').checked || !match) return;
+        const f = S.lm.getTemplateFeatures('box', match.tid);
+        const colors = [[255, 23, 68], [255, 145, 0], [255, 234, 0], [118, 255, 3], [0, 229, 255], [41, 121, 255], [213, 0, 249], [255, 64, 129]];
+        // feature positions are relative to the template's bounding box, i.e. to the match position
+        for (let i = 0; i < f.rows; i++) {
+            const [fx, fy, lab] = f.data32S.slice(3 * i, 3 * i + 3), c = colors[lab & 7];
+            cv.circle(disp, new cv.Point(match.x + fx, match.y + fy), 2, RGBA(...c), -1);
+        }
+        f.delete();
+    }
+    function drawTemplate(match) {
+        const c = $('tmpl'), g = c.getContext('2d');
+        g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
+        if (!match) { $('tmplCaption').textContent = 'No match above the threshold'; return; }
+        const T = S.templates[match.tid];
+        const img = renderPose(T.R, T.t);
+        const tmp = document.createElement('canvas'); tmp.width = W; tmp.height = H; tmp.getContext('2d').putImageData(img, 0, 0);
+        const s = Math.min(c.width / (T.bbW + 20), c.height / (T.bbH + 20));
+        g.drawImage(tmp, T.bbX - 10, T.bbY - 10, T.bbW + 20, T.bbH + 20, (c.width - (T.bbW + 20) * s) / 2, (c.height - (T.bbH + 20) * s) / 2, (T.bbW + 20) * s, (T.bbH + 20) * s);
+        $('tmplCaption').textContent = `Template ${match.tid}: elevation ${T.elev}°, azimuth ${T.az}°, roll ${T.roll}°, ${T.Z} cm · similarity ${match.sim.toFixed(0)} %`;
+    }
+    function annotationError() {
+        const ann = VIDEO.annotations[S.frame]; if (!ann) return null;
+        for (const [, [x, y]] of Object.entries(ann)) cv.circle(disp, new cv.Point(x, y), 5, RGBA(255, 255, 255), 2, cv.LINE_AA);
+        if (!S.pose) return null;
+        const a = projectVerts();
+        return mean(Object.entries(ann).map(([i, [x, y]]) => Math.hypot(a[2 * i] - x, a[2 * i + 1] - y)));
+    }
+    function drawTimeline() {
+        const c = $('timeline'), g = c.getContext('2d'), w = c.width / VIDEO.frames;
+        g.clearRect(0, 0, c.width, c.height);
+        const col = { track: '#1e8e3e', detect: '#e37400', lost: '#d93025' };
+        S.states.forEach((s, i) => { g.fillStyle = col[s]; g.fillRect(i * w, 6, Math.ceil(w), 26); });
+        g.fillStyle = '#5f6368'; g.font = '11px Roboto, sans-serif';
+        for (let f = 0; f <= VIDEO.frames; f += 50) { g.fillRect(f * w, 32, 1, 4); g.fillText(String(f), f * w + 2, 45); }
+    }
+
+    // ================= one frame =================
+    async function step(live) {
+        if (live) {
+            // real-time play: jump to the frame the video is showing; frames skipped while a slow detection ran
+            // keep the previous state on the timeline
+            const k = Math.min(VIDEO.frames - 1, Math.floor(vid.currentTime * VIDEO.fps + 1e-3));
+            if (k < S.frame) return true;
+            while (S.states.length < k) S.states.push(S.states.length ? S.states[S.states.length - 1] : 'lost');
+            S.frame = k;
+        }
+        if (S.frame >= VIDEO.frames) return false;
+        await grabFrame(S.frame, live);
+        if (S.showQ) { const q = S.lm.quantize(frameRGBA); cv.cvtColor(q, disp, cv.COLOR_RGB2RGBA); q.delete(); }
+        const method = S.method;
+        let state, match = null, ms = 0;
+        if (method === 'lm' || !S.pose) {
+            // 1. detection (every frame, or because there is no pose)
+            const mayDetect = method !== 'ols' || S.frame === 0 || !S.everDetected;
+            const det = mayDetect ? detect() : null;
+            match = S.lastMatch;
+            if (det) {
+                if (S.lostOnce && method !== 'lm' && S.states[S.states.length - 1] === 'lost') { S.recoveries++; S.recoveredAt.push(S.frame); }
+                S.detections++; S.everDetected = true;
+                S.pose = true; S.lowQ = 0; state = 'detect';
+                ols.delete(); ols = new cv.rapid_OLSTracker(pts3d, tris, 16, 20); // fresh colour histograms
+            } else { S.pose = false; state = 'lost'; }
+            if (match) { drawWire(RGBA(255, 64, 129), match.coarse); if (det) setPose(det.pose); }
+        } else {
+            // 2. tracking with OLS
+            let score = -1;
+            const t0 = performance.now();
+            if (poseInView()) { try { score = ols.compute(frameT, NUM, LEN, K, rvec, tvec, termCrit); } catch (e) { score = -1; } }
+            ms = performance.now() - t0; S.msTrack.push(ms);
+            const q = score < 0 ? null : edgeQuality();
+            S.lowQ = goodQ(q) ? 0 : S.lowQ + 1;
+            if (score < 0 || !q || S.lowQ >= 4) { S.pose = false; S.losses++; S.lostOnce = true; S.lostFrames = (S.lostFrames || []).concat(S.frame); state = 'lost'; }
+            else state = 'track';
+        }
+        S.states.push(state);
+        if (S.pose) drawWire(RGBA(255, 214, 0));
+        if (state === 'detect') drawFeatures(match);
+        const ann = annotationError();
+        if (VIDEO.annotations[S.frame]) S.annErr[S.frame] = ann === null ? null : +ann.toFixed(1);
+        cv.imshow('view', disp);
+        if (state !== 'track') drawTemplate(match);
+        drawTimeline();
+        const withPose = S.states.filter(s => s !== 'lost').length, annV = Object.values(S.annErr).filter(v => v !== null);
+        $('info').textContent =
+            `frame ${S.frame} / ${VIDEO.frames - 1}   ${state === 'track' ? 'tracking (OLS ' + ms.toFixed(1) + ' ms)' : state === 'detect' ? 'detected by LINEMOD' : 'no pose'}` +
+            (match && state !== 'track' ? `   best match: template ${match.tid}, similarity ${match.sim.toFixed(0)} %, edge support ${match.q ? (match.q.support * 100).toFixed(0) : '–'} %, appearance ${match.ncc.toFixed(2)}${match.flipped ? ' (half-turned)' : ''}` : '') + '\n' +
+            `${S.lm.numTemplates()} templates (built in ${(S.buildMs / 1000).toFixed(1)} s)   LINEMOD match ${mean(S.msMatch.slice(-20)).toFixed(0)} ms, detection incl. refinement ${mean(S.msDetect.slice(-20)).toFixed(0)} ms\n` +
+            `frames with a pose ${withPose} / ${S.states.length}   losses ${S.losses}   recoveries ${S.recoveries}` +
+            (annV.length ? `   hand-checked corners: ${annV.length} frames, mean error ${mean(annV).toFixed(1)} px` : '');
+        window.__debug = stats();
+        S.frame++;
+        return true;
+    }
+    function stats() {
+        const ann = Object.entries(S.annErr);
+        return { method: S.method, templates: S.lm ? S.lm.numTemplates() : 0, buildMs: Math.round(S.buildMs || 0), frame: S.frame, frames: S.states.length,
+            framesWithPose: S.states.filter(s => s !== 'lost').length, detectedFrames: S.states.filter(s => s === 'detect').length,
+            losses: S.losses, recoveries: S.recoveries, lostAt: (S.lostFrames || []).join(','), recoveredAt: S.recoveredAt.join(','),
+            firstPoseFrame: S.states.findIndex(s => s !== 'lost'),
+            msMatch: +mean(S.msMatch).toFixed(1), msDetect: +mean(S.msDetect).toFixed(1), msTrack: +mean(S.msTrack).toFixed(1),
+            annotated: ann.map(([k, v]) => `${k}:${v === null ? '-' : v}`).join(' '),
+            meanCornerErrPx: +mean(ann.map(([, v]) => v).filter(v => v !== null)).toFixed(1),
+            pose: S.pose ? poseToRt() : null, candidates: S.lastCandidates, appearanceScore, bench, buildTemplates, restart, step, renderPose, templatePoses: S.templates };
+    }
+
+    // ================= controls =================
+    function restart() {
+        S.frame = 0; S.pose = false; S.lowQ = 0; S.states = []; S.losses = 0; S.recoveries = 0; S.detections = 0; S.annErr = {};
+        S.msMatch = []; S.msDetect = []; S.msTrack = []; S.lostOnce = false; S.recoveredAt = []; S.lostFrames = []; S.everDetected = false; S.lastMatch = null;
+        S.method = $('method').value;
+        drawTimeline();
+    }
+    const yieldFrame = () => document.hidden ? yieldNow() : new Promise(r => requestAnimationFrame(r));
+    function setPlay(on) { S.running = on; $('play').textContent = on ? 'Stop' : (S.frame >= VIDEO.frames ? 'Play again' : 'Play sample'); }
+    let looping = false;
+    // Play: the video runs at its own speed and every iteration processes the newest decoded frame
+    // (requestVideoFrameCallback), so a slow LINEMOD search skips frames instead of slowing the clip down.
+    const nextVideoFrame = () => new Promise(r => {
+        let done = false; const fin = () => { if (!done) { done = true; r(); } };
+        if (vid.requestVideoFrameCallback && !document.hidden) vid.requestVideoFrameCallback(fin);
+        setTimeout(fin, document.hidden ? 0 : 50);
+    });
+    async function loop() {
+        if (looping) return; looping = true;
+        vid.currentTime = (S.frame + 0.5) / VIDEO.fps;
+        await new Promise(r => vid.addEventListener('seeked', r, { once: true }));
+        await vid.play().catch(() => { });
+        while (S.running) {
+            if (S.frame >= VIDEO.frames || vid.ended) { S.frame = VIDEO.frames; setPlay(false); break; }
+            try { await step(true); } catch (e) { console.error(e); $('status').textContent = 'Error: ' + (e.message || e); setPlay(false); }
+            await nextVideoFrame();
+        }
+        vid.pause();
+        looping = false;
+    }
+    async function stopLoop() { setPlay(false); while (looping) await new Promise(r => setTimeout(r, 10)); }
+    // whole clip, yielding between frames; returns the statistics (window.__debug.bench({method, density, thr}))
+    async function bench(opts = {}) {
+        await stopLoop();
+        if (opts.density && +opts.density !== S.lm.numTemplates() && String(opts.density) !== $('density').value) { $('density').value = String(opts.density); await buildTemplates(+opts.density); }
+        if (opts.method) $('method').value = opts.method;
+        if (opts.thr) { $('thr').value = opts.thr; $('thrVal').textContent = opts.thr + ' %'; }
+        restart();
+        const n = opts.frames || VIDEO.frames;
+        while (S.frame < n) { await step(); await yieldNow(); }
+        const st = stats(), out = { thr: +$('thr').value, density: $('density').value };
+        for (const [k, v] of Object.entries(st)) if (typeof v === 'number' || typeof v === 'string') out[k] = v;   // plain numbers only
+        return out;
+    }
+
+    // ================= start-up =================
+    (async () => {
+        cv = await window.cv; // custom Emscripten build: `cv` is a Promise
+        $('status').textContent = 'Loading the video and the box model…';
+        S.mesh = parsePly(await fetch(VIDEO.ply).then(r => r.text()));
+        S.centre = [0, 1, 2].map(k => (Math.min(...S.mesh.verts.map(v => v[k])) + Math.max(...S.mesh.verts.map(v => v[k]))) / 2);
+        await loadVideo();
+        K = cv.matFromArray(3, 3, cv.CV_64F, [F, 0, CX, 0, F, CY, 0, 0, 1]); dist0 = cv.Mat.zeros(5, 1, cv.CV_64F);
+        rvec = cv.Mat.zeros(3, 1, cv.CV_64F); tvec = cv.Mat.zeros(3, 1, cv.CV_64F);
+        pts3d = cv.matFromArray(S.mesh.verts.length, 1, cv.CV_32FC3, S.mesh.verts.flat());
+        tris = cv.matFromArray(S.mesh.tris.length, 1, cv.CV_32SC3, S.mesh.tris.flat());
+        ols = new cv.rapid_OLSTracker(pts3d, tris, 16, 20);      // histogram bins, Sobel threshold (as on the RAPID page)
+        refiner = new cv.rapid_Rapid(pts3d, tris);
+        termCrit = new cv.TermCriteria(cv.TermCriteria_MAX_ITER | cv.TermCriteria_EPS, 5, 1.5);
+        refineCrit = new cv.TermCriteria(cv.TermCriteria_MAX_ITER | cv.TermCriteria_EPS, 10, 0.5);
+        frameRGBA = new cv.Mat(H, W, cv.CV_8UC4); frameBGR = new cv.Mat(); frameT = new cv.Mat(); disp = new cv.Mat();
+        p2 = new cv.Mat(); c2 = new cv.Mat(); c3 = new cv.Mat(); bundle = new cv.Mat(); locs = new cv.Mat(); qcols = new cv.Mat(); qresp = new cv.Mat();
+        const grab = document.createElement('canvas'); grab.width = W; grab.height = H; grabCtx = grab.getContext('2d', { willReadFrequently: true });
+        await initThree();
+        await buildTemplates(+$('density').value);
+
+        $('play').onclick = async () => {
+            if (S.running) return stopLoop();
+            if (S.frame >= VIDEO.frames) restart();
+            setPlay(true); loop();
+        };
+        $('stepBtn').onclick = async () => { await stopLoop(); if (S.frame >= VIDEO.frames) restart(); step(); };
+        $('restart').onclick = async () => { await stopLoop(); restart(); step(); };
+        $('method').onchange = async () => { await stopLoop(); restart(); step(); };
+        $('density').onchange = async () => { await stopLoop(); for (const b of ['play', 'stepBtn', 'restart']) $(b).disabled = true;
+            await buildTemplates(+$('density').value); for (const b of ['play', 'stepBtn', 'restart']) $(b).disabled = false; restart(); step(); };
+        $('thr').oninput = () => $('thrVal').textContent = $('thr').value + ' %';
+        $('showQ').onclick = () => { S.showQ = !S.showQ; $('showQ').textContent = S.showQ ? 'Show the camera image' : 'Show what LINE sees'; };
+        for (const b of ['play', 'stepBtn', 'restart']) $(b).disabled = false;
+        restart();
+        window.__debug = stats();
+        await step();                                  // frame 0: detection
+    })();
+    </script>
+</body>
+</html>

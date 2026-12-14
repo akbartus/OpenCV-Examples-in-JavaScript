@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Planar Image Tracking (ORB + Optical Flow + Homography) · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <script src="../assets/calibration.js"></script>
+    <style>#targetPreview { width: 200px; } #gl { pointer-events: none; }</style>
+    <script type="importmap">
+        { "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        } }
+    </script>
+</head>
+
+<body>
+    <h1>Planar image tracking (image-target AR)</h1>
+    <p class="lead">A flat picture is found in the frame by matching ORB features and fitting a homography with RANSAC,
+        then followed frame to frame with Lucas-Kanade optical flow. The four corners plus the picture's physical
+        size give a 6-DoF pose (<code>solvePnP</code>), which places an animated 3D model (three.js) on the picture.</p>
+    <span id="status">Loading OpenCV.js…</span>
+    <div class="toolbar">
+        <button id="btnVideo" disabled>Play sample video</button>
+        <button id="btnCam" disabled>Start camera</button>
+        <button id="btnDemo" class="outlined" disabled>Synthetic demo</button>
+        <label>Target
+            <select id="targetSel">
+                <option value="box_top.jpg">Cookie box lid (box_top.jpg, sample video)</option>
+                <option value="graf1.jpg">Graffiti photo (graf1.jpg)</option>
+                <option value="pattern">Generated pattern</option>
+            </select>
+        </label>
+        <label>Your target <input type="file" id="targetFile" accept="image/*"></label>
+        <a id="dlTarget" download="tracking_target.png">Download printable target</a>
+    </div>
+    <div class="toolbar">
+        <label>3D object
+            <select id="objSel">
+                <option value="fox">Animated fox (glTF)</option>
+                <option value="box">Box</option>
+                <option value="none">None (outline only)</option>
+            </select>
+        </label>
+        <label>Target width (cm) <input id="targetCm" type="number" value="20" min="2" max="200" step="0.5"></label>
+        <label>Camera horizontal FOV (°) <input id="fov" type="range" min="30" max="100" value="60"> <span id="fovVal">60</span></label>
+        <label><input type="checkbox" id="showPts" checked> Tracked points</label>
+    </div>
+    <p id="calibNote" class="lead" hidden></p>
+    <div class="row">
+        <figure><canvas id="targetPreview"></canvas><figcaption>Target</figcaption></figure>
+        <figure>
+            <div class="stage"><canvas id="view"></canvas><canvas id="gl"></canvas></div>
+            <figcaption>Tracked target with a 3D model (pose from solvePnP). Fox model: PixelMannen (CC0), rigging and animation tomkranis (CC BY 4.0), glTF conversion @AsoboStudio and @scurest (CC BY 4.0), via the Khronos glTF Sample Assets.</figcaption>
+        </figure>
+    </div>
+    <p class="lead" id="videoCredit" style="font-size: 0.85em">Sample video: <code>box.mp4</code> and the reference photo
+        of the box from the OpenCV tutorial
+        <a href="https://github.com/opencv/opencv/tree/4.x/samples/cpp/tutorial_code/calib3d/real_time_pose_estimation/Data">real_time_pose_estimation</a>
+        (OpenCV, Apache-2.0); video re-encoded to H.264, target <code>box_top.jpg</code> = the box lid cropped and
+        perspective-rectified from that photo.</p>
+    <p class="lead" style="font-size: 0.85em">Synthetic demo background: <a href="https://commons.wikimedia.org/wiki/File:Ladies_Mahogany_Leather_Top_Desk-top_view.jpg">"Ladies Mahogany Leather Top Desk-top view"</a>
+        by Tangerineduel, <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>, via Wikimedia Commons;
+        cropped to 4:3 and scaled to 640×480 (<code>desk_leather_top.jpg</code>, shared under CC BY-SA 4.0).</p>
+    <pre id="info"></pre>
+
+    <script>
+        /* ---------------------------------------------------------------------------------
+         * Two-stage tracker (the same idea used by most commercial image-target SDKs):
+         *
+         *  DETECT  (slow, robust):  ORB keypoints in the frame, matched to ORB keypoints of the
+         *          target (Hamming distance, Lowe ratio test), homography with RANSAC.
+         *  TRACK   (fast, smooth):  the inlier points are followed frame to frame with pyramidal
+         *          Lucas-Kanade optical flow; a homography from target coords -> tracked points is
+         *          re-estimated every frame. When too few points survive, go back to DETECT.
+         *
+         * The homography gives the target outline. With a known physical size and camera focal length,
+         * solvePnP turns the 4 corners into a full 6-DoF pose, used here to draw a 3D box.
+         * --------------------------------------------------------------------------------- */
+        const $ = id => document.getElementById(id);
+        const W = 640, H = 480;
+        const MIN_MATCHES = 15, MIN_TRACKED = 12;
+
+        window.Module = { onRuntimeInitialized: init };
+        const s = document.createElement('script');
+        s.src = 'https://docs.opencv.org/4.10.0/opencv.js';
+        document.head.appendChild(s);
+
+        // ---------- a feature-rich default target, drawn with a seeded random generator ----------
+        function makeDefaultTarget() {
+            const c = document.createElement('canvas'); c.width = 600; c.height = 420;
+            const g = c.getContext('2d');
+            let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+            g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+            for (let i = 0; i < 140; i++) {
+                g.fillStyle = `hsl(${Math.floor(rnd() * 360)},${50 + rnd() * 40}%,${25 + rnd() * 45}%)`;
+                const x = rnd() * c.width, y = rnd() * c.height, r = 6 + rnd() * 34;
+                const k = rnd();
+                g.beginPath();
+                if (k < 0.35) g.rect(x, y, r * 1.6, r);
+                else if (k < 0.7) g.arc(x, y, r / 2, 0, Math.PI * 2);
+                else { g.moveTo(x, y); g.lineTo(x + r, y + r * 0.3); g.lineTo(x + r * 0.2, y + r); g.closePath(); }
+                g.fill();
+            }
+            g.fillStyle = '#111'; g.font = 'bold 54px sans-serif'; g.fillText('OpenCV.js', 150, 230);
+            g.lineWidth = 12; g.strokeStyle = '#111'; g.strokeRect(6, 6, c.width - 12, c.height - 12);
+            return c;
+        }
+
+        let orb, orbTarget, matcher;
+        // target views: 1 = the target as it is, 0.6 / 0.45 / 0.33 = seen tilted by about 53 / 63 / 71 degrees
+        const TARGET_VIEWS = [1, 0.6, 0.45, 0.33];
+        const target = { gray: null, pts: null, desc: null, w: 0, h: 0, widthMeters: 0.2 };
+
+        function setTarget(source) {
+            if (target.gray) { target.gray.delete(); target.desc.delete(); }
+            const rgba = cv.imread(source);
+            // keep the target at a moderate resolution: ORB is not scale invariant beyond its pyramid
+            const scale = Math.min(1, 480 / Math.max(rgba.cols, rgba.rows));
+            const small = new cv.Mat();
+            cv.resize(rgba, small, new cv.Size(Math.round(rgba.cols * scale), Math.round(rgba.rows * scale)), 0, 0, cv.INTER_AREA);
+            target.gray = new cv.Mat();
+            cv.cvtColor(small, target.gray, cv.COLOR_RGBA2GRAY);
+            target.w = small.cols; target.h = small.rows;
+            // View synthesis (the idea behind ASIFT): ORB copes with rotation and scale, but not with a strong
+            // tilt, e.g. a box lid seen from the front at 60-70 degrees. So ORB features are also computed on
+            // vertically squeezed copies of the target (what a tilted camera sees) and their positions are
+            // mapped back to the original target coordinates. All descriptors go into one matching set.
+            target.pts = []; target.desc = new cv.Mat();
+            const descs = new cv.MatVector(), none = new cv.Mat(), view = new cv.Mat();
+            for (const squeeze of TARGET_VIEWS) {
+                cv.resize(target.gray, view, new cv.Size(target.w, Math.max(8, Math.round(target.h * squeeze))), 0, 0, cv.INTER_AREA);
+                const kps = new cv.KeyPointVector(), desc = new cv.Mat();
+                orbTarget.detectAndCompute(view, none, kps, desc);
+                for (let i = 0; i < kps.size(); i++) { const p = kps.get(i).pt; target.pts.push([p.x, p.y / squeeze]); }
+                if (desc.rows) descs.push_back(desc);
+                kps.delete(); desc.delete();
+            }
+            if (descs.size()) cv.vconcat(descs, target.desc);
+            descs.delete(); none.delete(); view.delete();
+            cv.imshow('targetPreview', small);
+            target.rgba = target.rgba ? (target.rgba.delete(), small) : small;
+            rgba.delete();
+            state.mode = 'DETECT';
+            $('info').textContent = `target ${target.w}x${target.h}, ${target.pts.length} ORB keypoints (${TARGET_VIEWS.length} views)`;
+        }
+
+        // ---------- tracker state ----------
+        const state = { mode: 'DETECT', refPts: [], curPts: [], H: null };
+        let frameRgba, frameGray, prevGray;
+
+        function detect() {
+            const kps = new cv.KeyPointVector(), desc = new cv.Mat(), none = new cv.Mat();
+            orb.detectAndCompute(frameGray, none, kps, desc);
+            none.delete();
+            let result = false;
+            if (desc.rows >= MIN_MATCHES && target.desc.rows >= MIN_MATCHES) {
+                const matches = new cv.DMatchVectorVector();
+                matcher.knnMatch(desc, target.desc, matches, 2);
+                const ref = [], cur = [];
+                for (let i = 0; i < matches.size(); i++) {
+                    const m = matches.get(i);
+                    if (m.size() === 2) {
+                        const a = m.get(0), b = m.get(1);
+                        if (a.distance < 0.8 * b.distance) {
+                            const p = target.pts[a.trainIdx], q = kps.get(a.queryIdx).pt;
+                            ref.push(p[0], p[1]); cur.push(q.x, q.y);
+                        }
+                    }
+                    m.delete();
+                }
+                matches.delete();
+                if (ref.length / 2 >= MIN_MATCHES) result = fitHomography(ref, cur, 5);
+                if (result) seedTrackPoints();
+            }
+            kps.delete(); desc.delete();
+            return result;
+        }
+
+        // Fit target->frame homography with RANSAC, keep only inliers as the tracked point set.
+        function fitHomography(ref, cur, thresh) {
+            const n = ref.length / 2;
+            const a = cv.matFromArray(n, 1, cv.CV_32FC2, ref), b = cv.matFromArray(n, 1, cv.CV_32FC2, cur);
+            const mask = new cv.Mat();
+            const Hm = cv.findHomography(a, b, cv.RANSAC, thresh, mask);
+            let ok = false;
+            if (!Hm.empty()) {
+                const inRef = [], inCur = [];
+                for (let i = 0; i < n; i++) if (mask.data[i]) { inRef.push(ref[2 * i], ref[2 * i + 1]); inCur.push(cur[2 * i], cur[2 * i + 1]); }
+                const quad = projectCorners(Hm);
+                if (inRef.length / 2 >= MIN_TRACKED && isPlausibleQuad(quad)) {
+                    if (state.H) state.H.delete();
+                    state.H = Hm.clone();
+                    state.refPts = inRef; state.curPts = inCur; state.quad = quad;
+                    ok = true;
+                }
+            }
+            a.delete(); b.delete(); mask.delete(); Hm.delete();
+            return ok;
+        }
+
+        function projectCorners(Hm) {
+            const h = Hm.data64F, out = [];
+            for (const [x, y] of [[0, 0], [target.w, 0], [target.w, target.h], [0, target.h]]) {
+                const w = h[6] * x + h[7] * y + h[8];
+                out.push([(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w]);
+            }
+            return out;
+        }
+
+        // reject degenerate homographies: the projected target must be a convex, reasonably sized quad
+        function isPlausibleQuad(q) {
+            let sign = 0, area = 0;
+            for (let i = 0; i < 4; i++) {
+                const [x0, y0] = q[i], [x1, y1] = q[(i + 1) % 4], [x2, y2] = q[(i + 2) % 4];
+                const cross = (x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1);
+                if (Math.abs(cross) < 1e-6) return false;
+                if (sign === 0) sign = Math.sign(cross); else if (Math.sign(cross) !== sign) return false;
+                area += x0 * y1 - x1 * y0;
+            }
+            return Math.abs(area / 2) > 400;
+        }
+
+        // ORB keypoints are good for matching but poor for optical flow (many sit on weak corners and
+        // slide, which makes the pose drift). After a detection, pick Shi-Tomasi corners inside the
+        // target outline instead and map them back to target coordinates with the inverse homography.
+        function seedTrackPoints() {
+            const mask = cv.Mat.zeros(H, W, cv.CV_8U);
+            const poly = new cv.MatVector();
+            const q = cv.matFromArray(4, 1, cv.CV_32SC2, state.quad.flat().map(Math.round));
+            poly.push_back(q);
+            cv.fillPoly(mask, poly, new cv.Scalar(255));
+            const kernel = cv.Mat.ones(9, 9, cv.CV_8U);
+            cv.erode(mask, mask, kernel);                             // stay away from the outline
+            kernel.delete();
+            const pts = new cv.Mat();
+            cv.goodFeaturesToTrack(frameGray, pts, 200, 0.01, 8, mask, 3);
+            const Hinv = new cv.Mat();
+            cv.invert(state.H, Hinv);
+            const ref = new cv.Mat();
+            if (pts.rows >= MIN_TRACKED) {
+                cv.perspectiveTransform(pts, ref, Hinv);
+                state.curPts = Array.from(pts.data32F);
+                state.refPts = Array.from(ref.data32F);
+            }
+            state.seeded = state.curPts.length / 2;
+            [mask, poly, q, pts, Hinv, ref].forEach(m => m.delete());
+        }
+
+        function track() {
+            const n = state.curPts.length / 2;
+            const p0 = cv.matFromArray(n, 1, cv.CV_32FC2, state.curPts);
+            const p1 = new cv.Mat(), pBack = new cv.Mat(), st = new cv.Mat(), stBack = new cv.Mat(), err = new cv.Mat();
+            const crit = new cv.TermCriteria(cv.TermCriteria_EPS | cv.TermCriteria_COUNT, 20, 0.03);
+            const win = new cv.Size(21, 21);
+            cv.calcOpticalFlowPyrLK(prevGray, frameGray, p0, p1, st, err, win, 3, crit);
+            // forward-backward check: track the result back to the previous frame; a reliable point returns home
+            cv.calcOpticalFlowPyrLK(frameGray, prevGray, p1, pBack, stBack, err, win, 3, crit);
+            const ref = [], cur = [];
+            for (let i = 0; i < n; i++) {
+                const x = p1.data32F[2 * i], y = p1.data32F[2 * i + 1];
+                const fb = Math.hypot(pBack.data32F[2 * i] - state.curPts[2 * i], pBack.data32F[2 * i + 1] - state.curPts[2 * i + 1]);
+                if (st.data[i] === 1 && stBack.data[i] === 1 && fb < 1.0 && x >= 0 && y >= 0 && x < W && y < H) {
+                    ref.push(state.refPts[2 * i], state.refPts[2 * i + 1]); cur.push(x, y);
+                }
+            }
+            [p0, p1, pBack, st, stBack, err].forEach(m => m.delete());
+            // fall back to detection when too few points survive, or when RANSAC rejects most of them
+            // (a sign that optical flow slipped, e.g. after very fast motion)
+            if (ref.length / 2 < MIN_TRACKED || !fitHomography(ref, cur, 3)) return false;
+            if (state.curPts.length / ref.length < 0.5) return false;
+            // top the point set up again once half of the seeded points are lost
+            if (state.curPts.length / 2 < state.seeded / 2) seedTrackPoints();
+            return true;
+        }
+
+        // ---------- 6-DoF pose of the target ----------
+        // Target frame: origin at the picture centre, x right, y UP, z out of the picture towards the
+        // viewer (same convention as the ArUco page), in metres.
+        //
+        // Why the earlier version made the 3D object swim and flip:
+        //  * the pose came from only the 4 outline corners, so corner jitter was amplified at the top of the object;
+        //    now ALL tracked inlier points (typically 100-200) feed solvePnP;
+        //  * a planar target seen almost face-on has two valid poses (a "flip" ambiguity); IPPE returns whichever
+        //    fits slightly better, so the object could jump between them from frame to frame. Now IPPE is used
+        //    only to initialise; while tracking, ITERATIVE refinement starts from the previous pose and stays on it;
+        //  * the field of view (focal length) was a fixed guess. A wrong focal length makes the object lean
+        //    or "slide" when the target tilts: set it with the slider (the demo camera is exactly 60°).
+        let K, dist, rvec, tvec, havePose = false;
+        let camCalib = null;   // camera mode: intrinsics saved by ../camera_calibration (assets/calibration.js), else null
+        function focalFromFov(deg) { return (W / 2) / Math.tan(deg * Math.PI / 360); }
+        function updateIntrinsics() {
+            const f = focalFromFov(+$('fov').value);
+            const c = camCalib || { fx: f, fy: f, cx: W / 2, cy: H / 2, dist: [] };
+            if (K) K.delete();
+            K = cv.matFromArray(3, 3, cv.CV_64F, [c.fx, 0, c.cx, 0, c.fy, c.cy, 0, 0, 1]);
+            if (dist) { dist.data64F.fill(0); c.dist.slice(0, 5).forEach((v, i) => dist.data64F[i] = v); }
+            $('fovVal').textContent = $('fov').value;
+            havePose = false;
+            window.AR && window.AR.setIntrinsics(c.fx, c.fy, c.cx, c.cy, W, H);
+        }
+        const metresPerPx = () => target.widthMeters / target.w;
+        function estimatePose(fresh) {
+            const n = state.curPts.length / 2, s = metresPerPx(), o = new Float64Array(n * 3);
+            for (let i = 0; i < n; i++) {
+                o[3 * i] = (state.refPts[2 * i] - target.w / 2) * s;
+                o[3 * i + 1] = -(state.refPts[2 * i + 1] - target.h / 2) * s;
+            }
+            const obj = cv.matFromArray(n, 1, cv.CV_64FC3, Array.from(o));
+            const img = cv.matFromArray(n, 1, cv.CV_64FC2, state.curPts);
+            let ok;
+            if (fresh || !havePose) ok = cv.solvePnP(obj, img, K, dist, rvec, tvec, false, cv.SOLVEPNP_IPPE);
+            else ok = cv.solvePnP(obj, img, K, dist, rvec, tvec, true, cv.SOLVEPNP_ITERATIVE);
+            // reprojection RMS of the tracked points, a quality measure shown on screen
+            const proj = new cv.Mat();
+            cv.projectPoints(obj, rvec, tvec, K, dist, proj);
+            let e = 0;
+            for (let i = 0; i < 2 * n; i++) e += (proj.data64F[i] - state.curPts[i]) ** 2;
+            obj.delete(); img.delete(); proj.delete();
+            havePose = ok && tvec.data64F[2] > 0;
+            return havePose ? { rms: Math.sqrt(e / n), r: Array.from(rvec.data64F), t: Array.from(tvec.data64F) } : null;
+        }
+        function sendPoseToThree() {
+            if (!window.AR) return;
+            if (!havePose) { window.AR.hide(); return; }
+            const R = new cv.Mat(); cv.Rodrigues(rvec, R);
+            window.AR.setPose(Array.from(R.data64F), Array.from(tvec.data64F));
+            R.delete();
+        }
+        function drawOutline(rgb) {
+            for (let i = 0; i < 4; i++) {
+                const [x0, y0] = state.quad[i], [x1, y1] = state.quad[(i + 1) % 4];
+                cv.line(rgb, new cv.Point(x0, y0), new cv.Point(x1, y1), new cv.Scalar(0, 230, 0), 2);
+            }
+        }
+
+        // ---------- sources ----------
+        let source = null, synth = null, camStream = null;
+        function useCamera() {
+            return navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: W }, height: { ideal: H } }, audio: false })
+                .then(async stream => {
+                    camStream = stream;
+                    const video = document.createElement('video');
+                    video.playsInline = true; video.muted = true; video.srcObject = stream; await video.play();
+                    // saved camera calibration (if any) instead of the FOV guess; the frame is cover-fitted to W x H below
+                    camCalib = window.OpenCVCalibration ? window.OpenCVCalibration.load(W, H, video.videoWidth, video.videoHeight) : null;
+                    updateIntrinsics();
+                    if (window.OpenCVCalibration) { $('calibNote').innerHTML = window.OpenCVCalibration.note(camCalib); $('calibNote').hidden = false; }
+                    const c = document.createElement('canvas'); c.width = W; c.height = H;
+                    const ctx = c.getContext('2d', { willReadFrequently: true });
+                    source = () => {
+                        const s = Math.max(W / video.videoWidth, H / video.videoHeight);
+                        ctx.drawImage(video, (W - video.videoWidth * s) / 2, (H - video.videoHeight * s) / 2, video.videoWidth * s, video.videoHeight * s);
+                        frameRgba.data.set(ctx.getImageData(0, 0, W, H).data);
+                    };
+                    synth = null;
+                    return true;
+                }).catch(e => { $('info').textContent = 'Camera not available: ' + e.message; return false; });
+        }
+
+        // ---------- Play / Stop toggles: each source button starts its source, and stops it when clicked again ----------
+        const SOURCES = { btnVideo: ['Play sample video', 'Stop video'], btnCam: ['Start camera', 'Stop camera'], btnDemo: ['Synthetic demo', 'Stop demo'] };
+        let activeBtn = null;
+        function stopSources() {
+            source = null; synth = null;
+            if (sampleVideo) sampleVideo.pause();
+            if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
+            if (camCalib) { camCalib = null; updateIntrinsics(); }      // back to the FOV slider for the other sources
+            $('calibNote').hidden = true;
+            havePose = false; state.mode = 'DETECT';
+            window.AR && window.AR.hide();
+            for (const [id, [label]] of Object.entries(SOURCES)) $(id).textContent = label;
+            activeBtn = null;
+        }
+        async function toggleSource(id, start) {
+            const wasActive = activeBtn === id;
+            stopSources();
+            if (wasActive) { $('info').textContent = 'Stopped.'; return; }
+            const ok = await start();
+            if (ok === false) return;                           // e.g. camera permission denied
+            activeBtn = id; $(id).textContent = SOURCES[id][1];
+        }
+
+        // Ground-truth pose of the demo target at time t (seconds): rotation R (row-major 3x3, target -> camera)
+        // and translation t (metres). Target frame: x right, y up, z towards the viewer; camera frame: OpenCV.
+        function demoPose(t) {
+            const ax = Math.PI + 0.45 * Math.sin(t * 0.7);   // tilt forward / back (PI = facing the camera)
+            const ay = 0.45 * Math.sin(t * 0.5);             // turn left / right
+            const az = 0.35 * Math.sin(t * 0.4);             // in-plane rotation
+            const cx = Math.cos(ax), sx = Math.sin(ax), cy = Math.cos(ay), sy = Math.sin(ay), cz = Math.cos(az), sz = Math.sin(az);
+            // R = Rz * Ry * Rx
+            const R = [
+                cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx,
+                sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx,
+                -sy, cy * sx, cy * cx];
+            return { R, t: [0.07 * Math.sin(t * 0.6), 0.04 * Math.sin(t * 0.9), 0.42 + 0.08 * Math.sin(t * 0.45)] };
+        }
+
+        let deskPhoto = null;
+        async function useDemo() {
+            // Synthetic camera: the target (as a print) moves with a known homography over a real desk photo
+            // (CC BY-SA 4.0 top-down photo of a leather-top desk), so the tracked corners can be compared with the ground truth.
+            if (!deskPhoto) {
+                const im = new Image(); im.src = 'desk_leather_top.jpg'; await im.decode();
+                const c = document.createElement('canvas'); c.width = W; c.height = H;
+                c.getContext('2d').drawImage(im, 0, 0, W, H);
+                deskPhoto = cv.imread(c);
+            }
+            const bg = deskPhoto;
+            if (synth) synth.frame = 0;
+            synth = { bg, frame: 0, gtQuad: null };
+            source = () => {
+                const t = synth.frame++ / 30;          // frame based, so the motion per frame is like a 30 fps camera
+                // A real pinhole camera (60° horizontal FOV) looking at the printed target, which moves with a
+                // known 3D pose. The image corners are the true perspective projection, so the true pose is known.
+                const gt = demoPose(t);
+                const f = focalFromFov(60), s = target.widthMeters / 2, hs = s * target.h / target.w;
+                const corners = [[-s, hs], [s, hs], [s, -hs], [-s, -hs]].map(([X, Y]) => {
+                    const R = gt.R, x = R[0] * X + R[1] * Y + gt.t[0], y = R[3] * X + R[4] * Y + gt.t[1], z = R[6] * X + R[7] * Y + gt.t[2];
+                    return [f * x / z + W / 2, f * y / z + H / 2];
+                });
+                synth.gt = gt;
+                const src = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, target.w, 0, target.w, target.h, 0, target.h]);
+                const dst = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flat());
+                const Hm = cv.getPerspectiveTransform(src, dst);
+                bg.copyTo(frameRgba);
+                cv.warpPerspective(target.rgba, frameRgba, Hm, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_TRANSPARENT);
+                synth.gtQuad = corners;
+                src.delete(); dst.delete(); Hm.delete();
+            };
+        }
+
+        // ---------- real sample video ----------
+        // A real hand-held camera clip of a cookie box (OpenCV real_time_pose_estimation sample, Apache-2.0).
+        // The target is the box lid, rectified from the sample's reference photo (box_top.jpg).
+        // The video frames go through exactly the same pipeline as the camera frames.
+        const VIDEO_URL = '../assets/video/box.mp4', VIDEO_FPS = 30000 / 1001;
+        let sampleVideo = null;
+        async function useVideo() {
+            if ($('targetSel').value !== 'box_top.jpg') { $('targetSel').value = 'box_top.jpg'; await loadTarget('box_top.jpg'); }
+            if (!sampleVideo) {
+                sampleVideo = document.createElement('video');
+                sampleVideo.src = VIDEO_URL; sampleVideo.muted = true; sampleVideo.playsInline = true; sampleVideo.loop = true;
+                sampleVideo.crossOrigin = 'anonymous';
+                await new Promise((ok, fail) => { sampleVideo.onloadeddata = ok; sampleVideo.onerror = () => fail(new Error('cannot load ' + VIDEO_URL)); });
+            }
+            const c = document.createElement('canvas'); c.width = W; c.height = H;
+            const ctx = c.getContext('2d', { willReadFrequently: true });
+            let lastTime = -1;
+            synth = null; state.mode = 'DETECT';
+            source = () => {
+                if (sampleVideo.currentTime === lastTime) return false;    // no new video frame yet: skip
+                if (sampleVideo.currentTime < lastTime) state.mode = 'DETECT'; // the clip looped: start over
+                lastTime = sampleVideo.currentTime;
+                ctx.drawImage(sampleVideo, 0, 0, W, H);                       // the clip is 640x480 already
+                frameRgba.data.set(ctx.getImageData(0, 0, W, H).data);
+            };
+            sampleVideo.currentTime = 0;
+            await sampleVideo.play().catch(() => {});
+        }
+        // Test hook: process frame i of the sample video exactly once (seek, wait, step).
+        // Used to measure the tracker on every frame even when the page runs slower than real time.
+        window.__videoFrame = async i => {
+            if (!sampleVideo || !source) await useVideo();
+            sampleVideo.pause();
+            await new Promise(ok => { sampleVideo.onseeked = ok; sampleVideo.currentTime = (i + 0.5) / VIDEO_FPS; });
+            step();
+            return state.mode === 'TRACK' ? state.quad : null;
+        };
+
+        function loadTarget(name) {
+            // "Download printable target" offers the full-resolution file of the selected target
+            if (name === 'pattern') {
+                const c = makeDefaultTarget();
+                $('dlTarget').href = c.toDataURL('image/png'); $('dlTarget').download = 'tracking_target.png';
+                setTarget(c);
+                return Promise.resolve();
+            }
+            // the cookie box lid is 25.8 cm wide (box.ply in the OpenCV sample); other targets keep the width field
+            if (name === 'box_top.jpg' && $('targetCm').value !== '25.8') { $('targetCm').value = '25.8'; $('targetCm').onchange && $('targetCm').onchange(); }
+            $('dlTarget').href = name; $('dlTarget').download = name;
+            return new Promise(ok => { const img = new Image(); img.onload = () => { setTarget(img); ok(); }; img.src = name; });
+        }
+
+        function init() {
+            $('status').textContent = 'OpenCV.js is ready';
+            orb = new cv.ORB(1500);              // features per camera frame
+            orbTarget = new cv.ORB(500);         // features per target view
+            matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
+            frameRgba = new cv.Mat(H, W, cv.CV_8UC4);
+            frameGray = new cv.Mat(); prevGray = new cv.Mat();
+            dist = cv.Mat.zeros(5, 1, cv.CV_64F);
+            rvec = new cv.Mat(3, 1, cv.CV_64F); tvec = new cv.Mat(3, 1, cv.CV_64F);
+            updateIntrinsics();                                   // K from the FOV slider (60° default)
+            $('fov').oninput = updateIntrinsics;
+            $('targetCm').onchange = () => { target.widthMeters = Math.max(0.02, +$('targetCm').value / 100); havePose = false; window.AR && window.AR.setTargetWidth(target.widthMeters); };
+            $('objSel').onchange = () => window.AR && window.AR.setObject($('objSel').value);
+            window.addEventListener('ar-ready', () => {                 // three.js module finished loading
+                updateIntrinsics();                                     // (also passes K to three.js)
+                window.AR.setTargetWidth(target.widthMeters); window.AR.setObject($('objSel').value);
+            });
+            if (window.AR) window.dispatchEvent(new Event('ar-ready'));
+            $('view').width = W; $('view').height = H;
+
+            loadTarget($('targetSel').value);
+            $('targetSel').onchange = () => loadTarget($('targetSel').value);
+            $('targetFile').onchange = e => {
+                const file = e.target.files[0]; if (!file) return;
+                const img = new Image(); img.onload = () => setTarget(img); img.src = URL.createObjectURL(file);
+            };
+            $('btnCam').onclick = () => toggleSource('btnCam', useCamera);
+            $('btnDemo').onclick = () => toggleSource('btnDemo', useDemo);
+            $('btnVideo').onclick = () => toggleSource('btnVideo', useVideo);
+            $('btnCam').disabled = $('btnDemo').disabled = $('btnVideo').disabled = false;
+            requestAnimationFrame(loop);
+        }
+
+        window.__trackDebug = { frames: 0, found: 0, detects: 0, cornerErr: [] };
+        let lastT = performance.now(), fps = 0;
+        // one frame; separate from loop() so it can be driven from the console (window.__step())
+        function step() {
+            if (source && source() !== false) {               // a source returns false when it has no new frame
+                cv.cvtColor(frameRgba, frameGray, cv.COLOR_RGBA2GRAY);
+                const t0 = performance.now();
+                let found, fresh = false;
+                if (state.mode === 'TRACK') {
+                    found = track();
+                    if (!found) { state.mode = 'DETECT'; found = detect(); fresh = true; window.__trackDebug.detects++; }
+                } else { found = detect(); fresh = true; window.__trackDebug.detects++; }
+                if (found) state.mode = 'TRACK';
+                const pose = found ? estimatePose(fresh) : (havePose = false, null);
+                const ms = performance.now() - t0;
+                sendPoseToThree();
+
+                const rgb = new cv.Mat();
+                cv.cvtColor(frameRgba, rgb, cv.COLOR_RGBA2RGB);
+                let text = `mode ${state.mode}   ${ms.toFixed(1)} ms   ${fps.toFixed(0)} fps`;
+                if (found) {
+                    if ($('showPts').checked)
+                        for (let i = 0; i < state.curPts.length; i += 2)
+                            cv.circle(rgb, new cv.Point(state.curPts[i], state.curPts[i + 1]), 2, new cv.Scalar(255, 255, 0), -1);
+                    drawOutline(rgb);
+                    window.__trackDebug.found++;
+                    if (pose) text += `\npoints ${state.curPts.length / 2}   reprojection RMS ${pose.rms.toFixed(2)} px   distance ${(pose.t[2] * 100).toFixed(1)} cm (target width ${(target.widthMeters * 100).toFixed(1)} cm)`;
+                    if (synth && synth.gtQuad) {
+                        const e = state.quad.reduce((s, [x, y], i) => s + Math.hypot(x - synth.gtQuad[i][0], y - synth.gtQuad[i][1]), 0) / 4;
+                        window.__trackDebug.cornerErr.push(e);
+                        text += `\nvs ground truth: corner error ${e.toFixed(2)} px`;
+                        if (pose && synth.gt) {
+                            const R = new cv.Mat(); cv.Rodrigues(rvec, R);
+                            const a = Array.from(R.data64F), b = synth.gt.R; R.delete();   // copy before delete: data64F is a view into freed memory afterwards
+                            let tr = 0; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) tr += a[3 * j + i] * b[3 * j + i];
+                            const rotDeg = Math.acos(Math.min(1, Math.max(-1, (tr - 1) / 2))) * 180 / Math.PI;
+                            const tErr = Math.hypot(pose.t[0] - synth.gt.t[0], pose.t[1] - synth.gt.t[1], pose.t[2] - synth.gt.t[2]) * 1000;
+                            (window.__trackDebug.rotErr ||= []).push(rotDeg); (window.__trackDebug.posErr ||= []).push(tErr);
+                            text += `   rotation ${rotDeg.toFixed(2)}°   position ${tErr.toFixed(1)} mm` +
+                                (+$('fov').value !== 60 ? '   (the demo camera is 60°: set the FOV slider to 60)' : '');
+                        }
+                    }
+                } else text += '\nsearching for target...';
+                cv.imshow('view', rgb);
+                rgb.delete();
+                $('info').textContent = text;
+                frameGray.copyTo(prevGray);
+                window.__trackDebug.frames++;
+                const now = performance.now(); fps = 0.9 * fps + 0.1 * (1000 / (now - lastT)); lastT = now;
+                const ce = window.__trackDebug.cornerErr;
+                const mean = a => a && a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+                window.__debug = { frames: window.__trackDebug.frames, found: window.__trackDebug.found, detects: window.__trackDebug.detects,
+                    meanCornerErrPx: mean(ce), meanRotErrDeg: mean(window.__trackDebug.rotErr), meanPosErrMm: mean(window.__trackDebug.posErr),
+                    maxRotErrDeg: window.__trackDebug.rotErr ? Math.max(...window.__trackDebug.rotErr) : null };
+            }
+        }
+        window.__step = step;
+        function loop() { step(); requestAnimationFrame(loop); }
+    </script>
+
+    <script type="module">
+        // three.js overlay: a camera with the same intrinsics as OpenCV's K, and the 3D content placed with the
+        // OpenCV pose [R|t]. OpenCV camera axes (x right, y down, z forward) -> three.js camera axes
+        // (x right, y up, z backward): M = diag(1,-1,-1) * [R|t].
+        import * as THREE from 'three';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+        const canvas = document.getElementById('gl');
+        const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+        renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+        renderer.shadowMap.enabled = true;
+        const scene = new THREE.Scene();
+        scene.add(new THREE.HemisphereLight(0xffffff, 0x556070, 2.2));
+        const camera = new THREE.PerspectiveCamera();
+        camera.matrixAutoUpdate = false;
+        const anchor = new THREE.Group();                 // target frame: x right, y up, z out of the picture
+        anchor.matrixAutoUpdate = false; anchor.visible = false;
+        scene.add(anchor);
+        const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+        sun.position.set(0.3, 0.6, 1); sun.castShadow = true;
+        sun.shadow.mapSize.set(1024, 1024);
+        anchor.add(sun); anchor.add(sun.target);          // light fixed to the target, so the shadow stays on it
+        const content = new THREE.Group();
+        anchor.add(content);
+        const cvToGl = new THREE.Matrix4().makeScale(1, -1, -1);
+
+        let targetWidth = 0.2, kind = 'fox', fox = null, mixer = null, W = 640, H = 480;
+        const clock = new THREE.Clock();
+
+        new GLTFLoader().load('../assets/models/Fox.glb', gltf => {
+            fox = gltf.scene;
+            fox.traverse(o => { if (o.isMesh) o.castShadow = true; });
+            mixer = new THREE.AnimationMixer(fox);
+            const clip = gltf.animations.find(a => a.name === 'Survey') || gltf.animations[0];
+            if (clip) mixer.clipAction(clip).play();
+            build();
+        });
+
+        // rebuild the content for the current object kind and target width
+        function build() {
+            content.clear();
+            const w = targetWidth;
+            // invisible ground that only receives the model's shadow
+            const ground = new THREE.Mesh(new THREE.PlaneGeometry(w * 1.5, w * 1.5), new THREE.ShadowMaterial({ opacity: 0.35 }));
+            ground.receiveShadow = true;
+            content.add(ground);
+            sun.shadow.camera.left = sun.shadow.camera.bottom = -w; sun.shadow.camera.right = sun.shadow.camera.top = w;
+            sun.shadow.camera.near = 0.001; sun.shadow.camera.far = 10; sun.shadow.camera.updateProjectionMatrix();
+            sun.position.set(0.3 * w * 4, 0.6 * w * 4, w * 4);
+            if (kind === 'fox' && fox) {
+                // glTF models are y-up: rotate so the model's up is the target's z (out of the picture)
+                const holder = new THREE.Group();
+                holder.add(fox);
+                fox.rotation.set(0, 0, 0); fox.scale.setScalar(1); fox.position.set(0, 0, 0);
+                const box = new THREE.Box3().setFromObject(fox), size = box.getSize(new THREE.Vector3());
+                const s = (w * 0.75) / Math.max(size.x, size.z);  // fox length = 3/4 of the target width
+                fox.scale.setScalar(s);
+                const c = box.getCenter(new THREE.Vector3());
+                fox.position.set(-c.x * s, -box.min.y * s, -c.z * s);
+                fox.rotation.y = Math.PI / 2;                       // walk across the picture
+                holder.rotation.x = Math.PI / 2;
+                content.add(holder);
+            } else if (kind === 'box') {
+                const d = w * 0.3;
+                const geo = new THREE.BoxGeometry(w * 0.5, w * 0.5, d);
+                const cube = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x1a73e8, roughness: 0.4 }));
+                cube.position.z = d / 2; cube.castShadow = true;
+                cube.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0xffffff })));
+                content.add(cube);
+            }
+        }
+
+        window.AR = {
+            setIntrinsics(fx, fy, cx, cy, w, h, near = 0.01, far = 100) {
+                W = w; H = h;
+                renderer.setSize(w, h, false);
+                // OpenCV intrinsics -> OpenGL clip space (image y points down, GL y points up)
+                camera.projectionMatrix.set(
+                    2 * fx / w, 0, 1 - 2 * cx / w, 0,
+                    0, 2 * fy / h, 2 * cy / h - 1, 0,
+                    0, 0, -(far + near) / (far - near), -2 * far * near / (far - near),
+                    0, 0, -1, 0);
+                camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+            },
+            setPose(R, t) {
+                anchor.matrix.set(R[0], R[1], R[2], t[0], R[3], R[4], R[5], t[1], R[6], R[7], R[8], t[2], 0, 0, 0, 1)
+                    .premultiply(cvToGl);
+                anchor.matrixWorldNeedsUpdate = true;
+                anchor.visible = true;
+            },
+            hide() { anchor.visible = false; },
+            setTargetWidth(w) { targetWidth = w; build(); },
+            setObject(k) { kind = k; build(); },
+        };
+        renderer.setAnimationLoop(() => {
+            if (mixer) mixer.update(clock.getDelta());
+            renderer.render(scene, camera);
+        });
+        window.dispatchEvent(new Event('ar-ready'));
+    </script>
+</body>
+
+</html>

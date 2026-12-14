@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<!-- Bitwise operations (paste a logo with a non-rectangular shape), minimal version.
+     Needs bitwise_photo.jpg (photo) and bitwise_logo.png (logo on black) next to this file. -->
+<head><meta charset="utf-8"><title>Bitwise operations (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="photo" src="bitwise_photo.jpg"> <img id="logo" src="bitwise_logo.png">
+<canvas id="out"></canvas>
+
+<script>
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));
+    // 1. read both images (RGBA). cv.imread uses the displayed size: don't CSS-scale the <img>.
+    const dst = cv.imread('photo');
+    const logo = cv.imread('logo');
+
+    // 2. the logo goes into the top-left corner: a ROI is a view into dst, writing it writes dst
+    const roi = dst.roi(new cv.Rect(0, 0, logo.cols, logo.rows));
+
+    // 3. mask = logo pixels (anything brighter than almost-black), maskInv = everything else
+    const mask = new cv.Mat(), maskInv = new cv.Mat();
+    cv.cvtColor(logo, mask, cv.COLOR_RGBA2GRAY);
+    cv.threshold(mask, mask, 10, 255, cv.THRESH_BINARY);
+    cv.bitwise_not(mask, maskInv);
+
+    // 4. photo with the logo's shape blacked out, and the logo alone on black
+    const bg = new cv.Mat(), fg = new cv.Mat();
+    cv.bitwise_and(roi, roi, bg, maskInv);
+    cv.bitwise_and(logo, logo, fg, mask);
+
+    // 5. black + colour = colour: add the two and write the sum back into the ROI (= into dst)
+    cv.add(bg, fg, bg);
+    bg.copyTo(roi);
+    cv.imshow('out', dst);
+
+    // 6. free everything, the ROI view included (deleting a view does not free dst's pixels)
+    [dst, logo, roi, mask, maskInv, bg, fg].forEach(m => m.delete());
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

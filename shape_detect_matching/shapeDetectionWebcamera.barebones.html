@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html>
+<!-- Shape detection in video, minimal version. Needs shapes_montessori.mp4 next to this file (blue wooden shapes). -->
+<head>
+<meta charset="utf-8">
+<title>Shape detection in video (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    button { padding: 6px 18px; font-size: 15px; cursor: pointer; }
+    canvas { display: block; max-width: 100%; margin-top: 8px; }
+    pre { font-size: 14px; }
+</style>
+</head>
+<body>
+<button id="play" disabled>Play</button>
+<canvas id="out"></canvas>
+<pre id="info"></pre>
+<video id="video" src="shapes_montessori.mp4" muted playsinline loop style="display:none"></video>
+<!-- Webcam instead: VIDEO.srcObject = await navigator.mediaDevices.getUserMedia({ video: true }); VIDEO.play();
+     For dark shapes on white paper replace step 2 by: gray + cv.threshold(gray, mask, 0, 255, THRESH_BINARY_INV | THRESH_OTSU) -->
+
+<script>
+const VIDEO = document.getElementById('video');
+const NAMES = { 3: 'triangle', 4: 'square', 5: 'pentagon', 6: 'hexagon' };
+let W, H, src, hsv, mask, lo, hi, kernel, hierarchy, ctx;
+
+var Module = { onRuntimeInitialized: async () => {
+    await new Promise(r => VIDEO.readyState >= 2 ? r() : (VIDEO.onloadeddata = r));
+    W = VIDEO.videoWidth; H = VIDEO.videoHeight;
+    // 1. all work Mats created once; lo/hi are the HSV range of "blue" (OpenCV hue is 0-179)
+    src = new cv.Mat(H, W, cv.CV_8UC4); hsv = new cv.Mat(); mask = new cv.Mat(); hierarchy = new cv.Mat();
+    lo = new cv.Mat(H, W, cv.CV_8UC3, [95, 120, 60, 0]); hi = new cv.Mat(H, W, cv.CV_8UC3, [130, 255, 255, 0]);
+    kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
+    const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    document.getElementById('play').disabled = false;
+} };
+
+function processFrame() {
+    ctx.drawImage(VIDEO, 0, 0, W, H);
+    src.data.set(ctx.getImageData(0, 0, W, H).data);
+    // 2. binary mask: white where the pixel is blue, then remove speckles (morphological opening)
+    cv.cvtColor(src, hsv, cv.COLOR_RGBA2RGB);
+    cv.cvtColor(hsv, hsv, cv.COLOR_RGB2HSV);
+    cv.inRange(hsv, lo, hi, mask);
+    cv.morphologyEx(mask, mask, cv.MORPH_OPEN, kernel);
+    // 3. one outer contour per piece
+    const contours = new cv.MatVector(), found = [];
+    cv.findContours(mask, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+    for (let i = 0; i < contours.size(); i++) {
+        const c = contours.get(i);                       // a new Mat handle: delete it below
+        const area = cv.contourArea(c);
+        if (area > 300 && area < 30000) {
+            // 4. simplify the outline to a polygon; its number of corners names the shape
+            const approx = new cv.Mat();
+            cv.approxPolyDP(c, approx, 0.03 * cv.arcLength(c, true), true);
+            let name = NAMES[approx.rows] || 'circle';
+            // a disc seen at an angle is an ellipse (5-8 corners): call it a circle if a fitted ellipse covers it
+            if (approx.rows >= 5) {
+                const e = cv.fitEllipse(c);
+                if (Math.abs(Math.PI * e.size.width * e.size.height / 4 - area) < 0.06 * area) name = 'circle';
+            }
+            approx.delete();
+            // 5. draw the outline and the name at the centre (from the contour's moments)
+            const m = cv.moments(c);
+            cv.drawContours(src, contours, i, [0, 200, 0, 255], 2);
+            cv.putText(src, name, new cv.Point(m.m10 / m.m00 - 25, m.m01 / m.m00), cv.FONT_HERSHEY_SIMPLEX, 0.6, [255, 0, 0, 255], 2);
+            found.push(name);
+        }
+        c.delete();
+    }
+    contours.delete();
+    cv.imshow('out', src);
+    document.getElementById('info').textContent = found.join(', ');
+    if (!VIDEO.paused) requestAnimationFrame(processFrame);
+}
+
+document.getElementById('play').onclick = () => {
+    if (VIDEO.paused) { VIDEO.play(); requestAnimationFrame(processFrame); document.getElementById('play').textContent = 'Stop'; }
+    else { VIDEO.pause(); document.getElementById('play').textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

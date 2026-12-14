@@ -1,47 +1,65 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
-    <meta charset="utf-8">
-    <title>Subtracting Images (Matrixes) in OpenCV.js</title>
-    <script async src="https://docs.opencv.org/4.8.0/opencv.js" type="text/javascript"></script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Subtracting images · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 360px; }
+        .row figure img, .row figure canvas { width: 100%; }
+    </style>
 </head>
 
 <body>
-    <p id="status">OpenCV.js is loading...</p>
-    <div>
-        <img src="img1.jpg" id="imgInput1" width="400" height="250">
-        <img src="img2.jpg" id="imgInput2" width="400" height="250">
-        <canvas id="canvasOutput"></canvas>
+    <h1>Subtracting images</h1>
+    <p class="lead"><code>cv.subtract</code> computes <code>src1 − src2</code> per pixel and clamps negative values to 0. The alpha channel is dropped first (RGBA → RGB), otherwise 255 − 255 = 0 would make the result fully transparent. The samples show the same galaxy in 2018 and 2026: subtracting the old image from the new one
+        cancels everything that did not change and leaves the new supernova as a bright dot.</p>
+    <span id="status">Loading OpenCV.js…</span>
 
+    <div class="row">
+        <figure><img src="sub_after.jpg" id="imgInput1" alt="Image 1"><figcaption>src1 (5 Nov 2026)</figcaption></figure>
+        <figure><img src="sub_before.jpg" id="imgInput2" alt="Image 2"><figcaption>src2 (18 Nov 2018)</figcaption></figure>
+        <figure><canvas id="canvasOutput"></canvas><figcaption>src1 − src2</figcaption></figure>
     </div>
-    <script type="text/javascript">
-        let Module = {
-            onRuntimeInitialized() {
-                document.getElementById('status').innerHTML = 'OpenCV.js is ready.';
-                onOpenCvReady()
+
+    <p class="lead" style="font-size: 0.85em">Sample images: <a href="https://commons.wikimedia.org/wiki/File:DECam_observations_before-after_supernova_SN_2026ahvu_(noirlab2628c).jpg">"DECam observations before-after supernova SN 2026ahvu (noirlab2628c)"</a>
+        by Dark Energy Survey/DOE/FNAL/DECam/CTIO/NOIRLab/NSF/AURA (image processing: M. Zamani &amp; D. de Martin, NSF NOIRLab),
+        <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>, via Wikimedia Commons; the two panels were split, aligned, cropped and resized, and the
+        "SN 2026ahvu" label was removed from the 2026 panel.</p>
+    <script>
+        const $ = id => document.getElementById(id);
+        // cv.imread(<img>) uses the *displayed* size of the image (CSS may shrink it), so read the
+        // image at its natural size through an off-screen canvas instead.
+        function imreadNatural(im) {
+            const c = document.createElement('canvas');
+            c.width = im.naturalWidth; c.height = im.naturalHeight;
+            c.getContext('2d').drawImage(im, 0, 0);
+            return cv.imread(c);
+        }
+        // resolves when every <img> on the page has finished loading
+        const imagesLoaded = () => Promise.all([...document.images].map(im => im.complete ? 0 : new Promise(r => im.onload = im.onerror = r)));
+        window.Module = {
+            async onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                await imagesLoaded();
+                const src1 = imreadNatural($('imgInput1'));
+                const src2 = imreadNatural($('imgInput2'));
+                if (src2.cols !== src1.cols || src2.rows !== src1.rows) cv.resize(src2, src2, new cv.Size(src1.cols, src1.rows));
+                // drop the alpha channel so it is not subtracted too
+                const rgb1 = new cv.Mat(), rgb2 = new cv.Mat(), dst = new cv.Mat();
+                cv.cvtColor(src1, rgb1, cv.COLOR_RGBA2RGB);
+                cv.cvtColor(src2, rgb2, cv.COLOR_RGBA2RGB);
+                cv.subtract(rgb1, rgb2, dst);           // saturated: negative results become 0
+                cv.imshow('canvasOutput', dst);
+                window.__debug = { cols: dst.cols, rows: dst.rows, channels: dst.channels(), mean: cv.mean(dst).slice(0, 3) };
+                [src1, src2, rgb1, rgb2, dst].forEach(m => m.delete());
             }
         };
-        function onOpenCvReady() {
-            let src1 = cv.imread("imgInput1");
-            let src2 = cv.imread("imgInput2");
-            
-            // Convert images to RGB channel
-            let src1RGB = new cv.Mat();
-            let src2RGB = new cv.Mat();
-            // Subtraction works with RGB
-            cv.cvtColor(src1, src1RGB, cv.COLOR_BGR2RGB);
-            cv.cvtColor(src2, src2RGB, cv.COLOR_BGR2RGB);
-            let dst = new cv.Mat();
-            let mask = new cv.Mat();
-            let dtype = 0;
-            cv.subtract(src1RGB, src2RGB, dst);
-            cv.imshow('canvasOutput', dst);
-            
-            // Clean up
-            src1.delete(); src2.delete(); src1RGB.delete(); src2RGB.delete(); dst.delete(); mask.delete();
-        }
     </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

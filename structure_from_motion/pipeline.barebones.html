@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html>
+<!-- Incremental structure from motion over 10 photos, minimal version. Needs images/church/DJI_0352.jpg ... DJI_0370.jpg
+     and ../rapid_3d_tracking/opencv_rapid.js (custom OpenCV.js build with AKAZE, recoverPose, triangulatePoints).
+     The full page (pipeline.html) adds bundle adjustment (ba-icp.js), splitting into two halves merged with ICP,
+     outlier handling and a three.js viewer; this file is only the core loop. -->
+<head>
+<meta charset="utf-8">
+<title>Incremental structure from motion (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 24px; color: #202124; }
+    canvas { background: #111; border-radius: 8px; cursor: grab; max-width: 100%; }
+    pre { background: #f1f3f4; padding: 8px 12px; border-radius: 8px; }
+</style>
+</head>
+<body>
+<canvas id="view" width="800" height="560"></canvas>
+<pre id="info">Loading OpenCV…</pre>
+
+<script src="../rapid_3d_tracking/opencv_rapid.js"></script>
+<script>
+const FILES = [352, 354, 356, 358, 360, 362, 364, 366, 368, 370].map(n => `images/church/DJI_0${n}.jpg`);
+const FOCAL = 0.78;    // focal / image width, from EXIF (28 mm equivalent / 36 mm)
+const WINDOW = 3;      // match each photo with the next 3 (photos were taken in order around the church)
+const info = document.getElementById('info'), log = s => info.textContent += '\n' + s;
+
+async function loadView(src) {
+    const img = new Image(); img.src = src; await img.decode();
+    const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+    c.getContext('2d').drawImage(img, 0, 0);
+    const rgba = cv.imread(c), gray = new cv.Mat(), kpv = new cv.KeyPointVector(), desc = new cv.Mat(), none = new cv.Mat();
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+    // 1. AKAZE keypoints + binary descriptors for every photo
+    const akaze = new cv.AKAZE(); akaze.setThreshold(0.0002);
+    akaze.detectAndCompute(gray, none, kpv, desc);
+    const kp = []; for (let i = 0; i < kpv.size(); i++) { const p = kpv.get(i).pt; kp.push([p.x, p.y]); }
+    const pixels = rgba.data.slice(), w = rgba.cols, h = rgba.rows;
+    [rgba, gray, kpv, none, akaze].forEach(o => o.delete());
+    return { kp, desc, pixels, w, h, kpTrack: new Int32Array(kp.length).fill(-1), cam: null };
+}
+
+// 2. Match two photos: ratio test, then keep only matches that fit one fundamental matrix (RANSAC).
+function matchPair(A, B) {
+    const bf = new cv.BFMatcher(cv.NORM_HAMMING, false), knn = new cv.DMatchVectorVector(), m = [];
+    bf.knnMatch(A.desc, B.desc, knn, 2);
+    for (let i = 0; i < knn.size(); i++) {
+        const k = knn.get(i);
+        if (k.size() === 2 && k.get(0).distance < 0.8 * k.get(1).distance) m.push([k.get(0).queryIdx, k.get(0).trainIdx]);
+        k.delete();
+    }
+    bf.delete(); knn.delete();
+    if (m.length < 15) return [];
+    const p1 = cv.matFromArray(m.length, 1, cv.CV_64FC2, m.flatMap(([a]) => A.kp[a]));
+    const p2 = cv.matFromArray(m.length, 1, cv.CV_64FC2, m.flatMap(([, b]) => B.kp[b]));
+    const mask = new cv.Mat(), F = cv.findFundamentalMat(p1, p2, cv.FM_RANSAC, 1.5, 0.999, 2000, mask);
+    const good = m.filter((_, i) => mask.data[i]);
+    [p1, p2, mask, F].forEach(o => o.delete());
+    return good;
+}
+
+// Projection matrix P = K [R | t] as a flat array, and the camera centre C = -R^T t.
+const projMat = (K, c) => [0, 1, 2].flatMap(i => [0, 1, 2, 3].map(j => [0, 1, 2].reduce((s, q) => s + K[3 * i + q] * (j < 3 ? c.R[3 * q + j] : c.t[q]), 0)));
+const centre = c => [0, 1, 2].map(i => -(c.R[i] * c.t[0] + c.R[3 + i] * c.t[1] + c.R[6 + i] * c.t[2]));
+function reprojErr(P, X, x) { const p = [0, 1, 2].map(i => P[4 * i] * X[0] + P[4 * i + 1] * X[1] + P[4 * i + 2] * X[2] + P[4 * i + 3]);
+    return p[2] <= 0 ? Infinity : Math.hypot(p[0] / p[2] - x[0], p[1] / p[2] - x[1]); }
+
+// 3. Triangulate tracks seen in views a and b (both with known pose); keep points with small reprojection error.
+function triangulate(views, tracks, K, a, b) {
+    const ids = tracks.map((t, id) => id).filter(id => !tracks[id].X && tracks[id].obs.has(a) && tracks[id].obs.has(b));
+    if (!ids.length) return 0;
+    const Pa = projMat(K, views[a].cam), Pb = projMat(K, views[b].cam);
+    const xa = ids.map(id => views[a].kp[tracks[id].obs.get(a)]), xb = ids.map(id => views[b].kp[tracks[id].obs.get(b)]);
+    const m1 = cv.matFromArray(2, ids.length, cv.CV_64F, [...xa.map(p => p[0]), ...xa.map(p => p[1])]);
+    const m2 = cv.matFromArray(2, ids.length, cv.CV_64F, [...xb.map(p => p[0]), ...xb.map(p => p[1])]);
+    const P1 = cv.matFromArray(3, 4, cv.CV_64F, Pa), P2 = cv.matFromArray(3, 4, cv.CV_64F, Pb), X4 = new cv.Mat();
+    cv.triangulatePoints(P1, P2, m1, m2, X4);
+    const N = ids.length, d = X4.data64F; let added = 0;
+    ids.forEach((id, j) => {
+        const X = [d[j] / d[3 * N + j], d[N + j] / d[3 * N + j], d[2 * N + j] / d[3 * N + j]];
+        if (reprojErr(Pa, X, xa[j]) < 2 && reprojErr(Pb, X, xb[j]) < 2) { tracks[id].X = X; added++; }
+    });
+    [m1, m2, P1, P2, X4].forEach(o => o.delete());
+    return added;
+}
+
+async function run() {
+    cv = await cv;   // this custom build hands out `cv` as a Promise
+    info.textContent = 'Features…';
+    const views = []; for (const f of FILES) views.push(await loadView(f));
+    const w = views[0].w, h = views[0].h, f = FOCAL * Math.max(w, h);
+    const K = [f, 0, w / 2, 0, f, h / 2, 0, 0, 1];
+    const Kmat = cv.matFromArray(3, 3, cv.CV_64F, K), dist = cv.Mat.zeros(1, 5, cv.CV_64F);
+
+    // 4. Tracks: chain matches so that one physical point gets one id across all photos that see it.
+    const tracks = [];
+    for (let i = 0; i < views.length; i++) for (let j = i + 1; j <= Math.min(i + WINDOW, views.length - 1); j++) {
+        for (const [a, b] of matchPair(views[i], views[j])) {
+            let t = views[i].kpTrack[a], u = views[j].kpTrack[b];
+            if (t >= 0 && u >= 0) continue;                     // both already in (maybe different) tracks: skip
+            if (t < 0 && u < 0) { t = tracks.length; tracks.push({ obs: new Map(), X: null }); }
+            if (t < 0) t = u;
+            const o = tracks[t].obs;
+            if ((o.has(i) && o.get(i) !== a) || (o.has(j) && o.get(j) !== b)) continue;   // never 2 keypoints of one photo in a track
+            tracks[t].obs.set(i, a).set(j, b); views[i].kpTrack[a] = views[j].kpTrack[b] = t;
+        }
+    }
+    info.textContent = `${tracks.length} tracks`;
+
+    // 5. Initialise with photos 0 and 1: essential matrix -> R, t. Photo 0 is the world origin.
+    const ids01 = tracks.filter(t => t.obs.has(0) && t.obs.has(1));
+    const p0 = cv.matFromArray(ids01.length, 1, cv.CV_64FC2, ids01.flatMap(t => views[0].kp[t.obs.get(0)]));
+    const p1 = cv.matFromArray(ids01.length, 1, cv.CV_64FC2, ids01.flatMap(t => views[1].kp[t.obs.get(1)]));
+    const emask = new cv.Mat(), E = cv.findEssentialMat(p0, p1, Kmat, cv.RANSAC, 0.999, 1.0, 1000, emask);
+    const R = new cv.Mat(), t = new cv.Mat(), pmask = new cv.Mat();
+    cv.recoverPose(p0, p1, Kmat, dist, Kmat, dist, E, R, t, cv.RANSAC, 0.999, 1.0, pmask);
+    views[0].cam = { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] };
+    views[1].cam = { R: Array.from(R.data64F), t: Array.from(t.data64F) };
+    [p0, p1, emask, E, R, t, pmask].forEach(o => o.delete());
+    log(`init 1-2: ${triangulate(views, tracks, K, 0, 1)} points`);
+
+    // 6. Add the other photos one by one: 2D-3D matches -> solvePnPRansac gives the new camera pose,
+    //    then triangulate new points with every earlier camera.
+    for (let v = 2; v < views.length; v++) {
+        await new Promise(r => setTimeout(r));   // let the page repaint
+        const known = tracks.filter(tr => tr.X && tr.obs.has(v));
+        if (known.length < 12) { log(`view ${v + 1}: only ${known.length} 2D-3D matches, skipped`); continue; }
+        const obj = cv.matFromArray(known.length, 1, cv.CV_64FC3, known.flatMap(tr => tr.X));
+        const img = cv.matFromArray(known.length, 1, cv.CV_64FC2, known.flatMap(tr => views[v].kp[tr.obs.get(v)]));
+        const rvec = new cv.Mat(), tvec = new cv.Mat(), inl = new cv.Mat(), Rm = new cv.Mat();
+        cv.solvePnPRansac(obj, img, Kmat, dist, rvec, tvec, false, 1000, 4.0, 0.999, inl, cv.SOLVEPNP_EPNP);
+        cv.Rodrigues(rvec, Rm);   // rotation vector -> 3x3 matrix
+        views[v].cam = { R: Array.from(Rm.data64F), t: Array.from(tvec.data64F) };
+        let added = 0; for (let u = 0; u < v; u++) if (views[u].cam) added += triangulate(views, tracks, K, u, v);
+        log(`view ${v + 1}: ${known.length} 2D-3D matches, ${inl.rows} PnP inliers, ${added} new points`);
+        [obj, img, rvec, tvec, inl, Rm].forEach(o => o.delete());
+    }
+    views.forEach(vw => vw.desc.delete()); Kmat.delete(); dist.delete();
+
+    // 7. Colour each point from the first photo that sees it, then draw.
+    const points = tracks.filter(tr => tr.X).map(tr => {
+        const [v, k] = tr.obs.entries().next().value, [x, y] = views[v].kp[k], o = 4 * (Math.round(y) * w + Math.round(x));
+        return { X: tr.X, color: `rgb(${views[v].pixels[o]},${views[v].pixels[o + 1]},${views[v].pixels[o + 2]})` };
+    });
+    log(`${points.length} points, ${views.filter(vw => vw.cam).length}/${views.length} cameras (no bundle adjustment)`);
+    draw3D(points, views.filter(vw => vw.cam).map(vw => centre(vw.cam)));
+}
+
+// Tiny 2D-canvas viewer: rotate around the middle of the camera ring, perspective-project, drag to orbit.
+function draw3D(points, cams) {
+    const cvs = document.getElementById('view'), g = cvs.getContext('2d');
+    const mid = [0, 1, 2].map(a => cams.reduce((s, c) => s + c[a], 0) / cams.length);
+    const r = Math.max(...cams.map(c => Math.hypot(c[0] - mid[0], c[1] - mid[1], c[2] - mid[2])));
+    const near = points.filter(p => Math.hypot(p.X[0] - mid[0], p.X[1] - mid[1], p.X[2] - mid[2]) < 2 * r);   // hide far background
+    let yaw = 0, pitch = 1.1;    // start looking down on the ring from above (OpenCV y points down)
+    function project(X) {
+        let x = X[0] - mid[0], y = X[1] - mid[1], z = X[2] - mid[2];
+        [x, z] = [x * Math.cos(yaw) + z * Math.sin(yaw), -x * Math.sin(yaw) + z * Math.cos(yaw)];
+        [y, z] = [y * Math.cos(pitch) - z * Math.sin(pitch), y * Math.sin(pitch) + z * Math.cos(pitch)];
+        const s = 800 / (z + 4 * r);
+        return [cvs.width / 2 + x * s, cvs.height / 2 + y * s];
+    }
+    function render() {
+        g.clearRect(0, 0, cvs.width, cvs.height);
+        for (const p of near) { const [u, v] = project(p.X); g.fillStyle = p.color; g.fillRect(u - 1, v - 1, 3, 3); }
+        cams.forEach((C, i) => { const [u, v] = project(C); g.fillStyle = i ? '#fbbc04' : '#4285f4'; g.fillRect(u - 5, v - 5, 10, 10); });
+    }
+    let drag = null;
+    cvs.onpointerdown = e => drag = [e.clientX, e.clientY];
+    onpointerup = () => drag = null;
+    cvs.onpointermove = e => { if (!drag) return; yaw += (e.clientX - drag[0]) / 200; pitch -= (e.clientY - drag[1]) / 200; drag = [e.clientX, e.clientY]; render(); };
+    render();
+}
+
+run().catch(e => info.textContent += '\nError: ' + (e.message || e));
+</script>
+</body>
+</html>

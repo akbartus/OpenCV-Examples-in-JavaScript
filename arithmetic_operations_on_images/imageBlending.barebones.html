@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<!-- Image blending, minimal version. Needs blend_a.jpg and blend_b.jpg next to this file. -->
+<head><meta charset="utf-8"><title>Image blending (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+    input[type=range] { width: 240px; vertical-align: middle; }
+</style>
+</head>
+<body>
+<p>&alpha; <input id="alpha" type="range" min="0" max="1" step="0.01" value="0.5"> <span id="av">0.50</span></p>
+<img id="img1" src="blend_a.jpg"> <img id="img2" src="blend_b.jpg">
+<canvas id="out"></canvas>
+
+<script>
+let src1, src2, dst;   // read the images once and reuse the output Mat on every slider move
+
+function blend() {
+    const alpha = +document.getElementById('alpha').value;
+    document.getElementById('av').textContent = alpha.toFixed(2);
+    // 3. weighted sum: dst = alpha*src1 + beta*src2 + gamma. With alpha + beta = 1 it is a cross-fade.
+    cv.addWeighted(src1, alpha, src2, 1 - alpha, 0, dst);
+    cv.imshow('out', dst);
+}
+
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));
+    // 1. image -> cv.Mat (RGBA). cv.imread uses the displayed size: don't CSS-scale the <img>.
+    src1 = cv.imread('img1');
+    src2 = cv.imread('img2');
+    // 2. addWeighted needs the same size and type
+    cv.resize(src2, src2, new cv.Size(src1.cols, src1.rows));
+    dst = new cv.Mat();
+    blend();
+    document.getElementById('alpha').oninput = blend;
+    // (these three Mats live as long as the page; call .delete() on them if you tear the page down)
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ArUco Marker Pose + three.js AR · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <script src="../assets/calibration.js"></script>
+    <style>#gl { pointer-events: none; }</style>
+    <script type="importmap">
+        { "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        } }
+    </script>
+</head>
+
+<body>
+    <h1>Marker pose estimation with a three.js overlay</h1>
+    <p class="lead">The four corners of an ArUco marker of known size give its 3D pose: <code>cv.solvePnP</code>
+        (IPPE_SQUARE) returns the rotation and translation of the marker in the camera frame. The same pose and
+        camera intrinsics drive a three.js camera, so 3D content sits on the marker.</p>
+    <span id="status">Loading OpenCV.js…</span>
+    <div class="toolbar">
+        <button id="btnSample" disabled>Play sample</button>
+        <button id="btnCam" disabled>Start camera</button>
+        <label>Dictionary <select id="dictSel"></select></label>
+        <a id="dlMarker" download="marker_id0.png">Download marker (id 0)</a>
+        <label>Load .glb model <input type="file" id="glb" accept=".glb,.gltf"></label>
+    </div>
+    <div class="toolbar">
+        <label>Marker side (m) <input id="markerLen" type="number" value="0.05" step="0.005" min="0.01"></label>
+        <label>3D content on marker id <input id="anchorId" type="number" value="-1" min="-1" step="1" style="width: 4em"> (-1 = first found)</label>
+        <label>Horizontal FOV (°) <input id="fov" type="range" min="40" max="100" value="60"> <span id="fovVal">60</span></label>
+        <label><input type="checkbox" id="showAxes" checked> OpenCV axes</label>
+    </div>
+    <p id="calibNote" class="lead" hidden></p>
+    <figure>
+        <div class="stage"><canvas id="view"></canvas><canvas id="gl"></canvas></div>
+        <figcaption>Camera image with detected markers and their axes (OpenCV), 3D content (three.js).
+            Sample video: <code>test.mp4</code> from
+            <a href="https://github.com/TangentH/AR-Gallery">TangentH/AR-Gallery</a>, Copyright (c) 2024 Tangent-H,
+            Kannospark, MIT License; scaled to 640 px, audio removed, re-encoded (H.264). It shows five DICT_5X5_100
+            markers (ids 1-5). The source does not state the printed size or the camera: the sample uses a marker side
+            of 0.03 m, estimated from the A4 sheet (about ±20 %), and a 55° FOV, estimated from the markers being
+            coplanar. A wrong side length only scales the translation; the overlay stays aligned.</figcaption>
+    </figure>
+    <pre id="info"></pre>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+        /* ---------------------------------------------------------------------------------
+         * Pipeline per frame:
+         *   1. detect ArUco corners (cv.aruco_ArucoDetector)
+         *   2. for every marker: solvePnP(IPPE_SQUARE) -> rvec, tvec  (marker pose in the camera frame)
+         *   3. for the anchor marker: Rodrigues(rvec) -> R, build 4x4 [R|t], convert OpenCV axes (x right,
+         *      y down, z forward) to three.js axes (x right, y up, z backward): M = diag(1,-1,-1) * [R|t]
+         *   4. three.js camera uses a projection matrix built from the same intrinsics (fx, fy, cx, cy)
+         * Without calibration we approximate fx = fy from the horizontal field of view.
+         *
+         * Frame sources: the sample video (a real phone clip of printed DICT_5X5_100 markers) or your
+         * camera. Each source button is a toggle: click once to start, again to stop.
+         * --------------------------------------------------------------------------------- */
+        const $ = id => document.getElementById(id);
+        let W = 640, H = 480;
+        const SAMPLE = { url: 'aruco_5x5_sheet.mp4', fps: 30, dict: 'DICT_5X5_100', markerLen: 0.03, fov: 55, anchorId: 2 };
+        const DICTS = ['DICT_4X4_50', 'DICT_4X4_100', 'DICT_4X4_250', 'DICT_4X4_1000', 'DICT_5X5_50', 'DICT_5X5_100',
+            'DICT_5X5_250', 'DICT_5X5_1000', 'DICT_6X6_50', 'DICT_6X6_100', 'DICT_6X6_250', 'DICT_6X6_1000',
+            'DICT_7X7_50', 'DICT_7X7_100', 'DICT_7X7_250', 'DICT_7X7_1000', 'DICT_ARUCO_ORIGINAL',
+            'DICT_APRILTAG_16h5', 'DICT_APRILTAG_25h9', 'DICT_APRILTAG_36h10', 'DICT_APRILTAG_36h11'];
+
+        await new Promise(res => {
+            window.Module = { onRuntimeInitialized: res };
+            const s = document.createElement('script');
+            s.src = 'https://docs.opencv.org/4.10.0/opencv.js';
+            document.head.appendChild(s);
+        });
+        $('status').textContent = 'OpenCV.js is ready';
+
+        // ---------- OpenCV objects (allocated once) ----------
+        let dictionary = null, detector = null;
+        let rgba = new cv.Mat(H, W, cv.CV_8UC4);
+        const rgb = new cv.Mat();
+        const corners = new cv.MatVector(), rejected = new cv.MatVector(), ids = new cv.Mat();
+        const rvec = new cv.Mat(3, 1, cv.CV_64F), tvec = new cv.Mat(3, 1, cv.CV_64F);
+        const R = new cv.Mat();
+        const dist = cv.Mat.zeros(5, 1, cv.CV_64F);
+        let K = new cv.Mat();
+
+        for (const d of DICTS) if (cv[d] !== undefined) $('dictSel').add(new Option(d, d));
+        $('dictSel').value = 'DICT_4X4_50';
+        function initAruco() {
+            if (detector) { detector.delete(); dictionary.delete(); }
+            dictionary = cv.getPredefinedDictionary(cv[$('dictSel').value]);
+            detector = new cv.aruco_ArucoDetector(dictionary, new cv.aruco_DetectorParameters(),
+                new cv.aruco_RefineParameters(10, 3, true));
+            // Marker download (print it at a known size and enter that size above)
+            const m = new cv.Mat(), padded = new cv.Mat();
+            dictionary.generateImageMarker(0, 400, m, 1);
+            cv.copyMakeBorder(m, padded, 60, 60, 60, 60, cv.BORDER_CONSTANT, new cv.Scalar(255));
+            const c = document.createElement('canvas');
+            cv.imshow(c, padded);
+            $('dlMarker').href = c.toDataURL('image/png');
+            $('dlMarker').download = `marker_${$('dictSel').value}_id0.png`;
+            $('dlMarker').textContent = `Download marker (${$('dictSel').value}, id 0)`;
+            m.delete(); padded.delete();
+        }
+        initAruco();
+        $('dictSel').onchange = initAruco;
+
+        function focalFromFov() { return (W / 2) / Math.tan(THREE.MathUtils.degToRad(+$('fov').value) / 2); }
+        let camCalib = null;   // camera mode: intrinsics saved by ../camera_calibration (assets/calibration.js), else null
+        function updateIntrinsics() {
+            const f = focalFromFov();
+            const c = camCalib || { fx: f, fy: f, cx: W / 2, cy: H / 2, dist: [] };
+            K.delete();
+            K = cv.matFromArray(3, 3, cv.CV_64F, [c.fx, 0, c.cx, 0, c.fy, c.cy, 0, 0, 1]);
+            dist.data64F.fill(0); c.dist.slice(0, 5).forEach((v, i) => dist.data64F[i] = v);
+            updateProjection(c.fx, c.fy, c.cx, c.cy);
+            $('fovVal').textContent = $('fov').value;
+        }
+
+        // ---------- three.js scene ----------
+        const view = $('view'), glCanvas = $('gl');
+        const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, alpha: true, antialias: true });
+        const scene = new THREE.Scene();
+        scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2.5));
+        const sun = new THREE.DirectionalLight(0xffffff, 2); sun.position.set(0.3, 1, 1); scene.add(sun);
+        const camera = new THREE.PerspectiveCamera();
+        camera.matrixAutoUpdate = false; // camera sits at the origin, looking down -z
+
+        function updateProjection(fx, fy, cx, cy, near = 0.01, far = 100) {
+            // OpenCV intrinsics -> OpenGL clip space (image y points down, GL y points up)
+            camera.projectionMatrix.set(
+                2 * fx / W, 0, 1 - 2 * cx / W, 0,
+                0, 2 * fy / H, 2 * cy / H - 1, 0,
+                0, 0, -(far + near) / (far - near), -2 * far * near / (far - near),
+                0, 0, -1, 0);
+            camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+        }
+        // the video size decides the canvas size and the intrinsics (cx, cy, f)
+        function setSize(w, h) {
+            W = w; H = h;
+            view.width = W; view.height = H;
+            renderer.setSize(W, H, false);
+            rgba.delete(); rgba = new cv.Mat(H, W, cv.CV_8UC4);
+            updateIntrinsics();
+        }
+
+        // Anchor = marker coordinate frame: origin at marker centre, x right, y up, z out of the marker
+        const anchor = new THREE.Group();
+        anchor.visible = false;
+        scene.add(anchor);
+        const content = new THREE.Group();
+        anchor.add(content);
+        function defaultContent() {
+            content.clear();
+            const L = +$('markerLen').value;
+            const cube = new THREE.Mesh(new THREE.BoxGeometry(L, L, L),
+                new THREE.MeshStandardMaterial({ color: 0x2f7cf6, transparent: true, opacity: 0.85 }));
+            cube.position.z = L / 2;
+            const edges = new THREE.LineSegments(new THREE.EdgesGeometry(cube.geometry),
+                new THREE.LineBasicMaterial({ color: 0xffffff }));
+            cube.add(edges);
+            content.add(cube);
+        }
+        defaultContent();
+        $('markerLen').onchange = () => { defaultContent(); };
+
+        $('glb').onchange = e => {
+            const file = e.target.files[0]; if (!file) return;
+            new GLTFLoader().load(URL.createObjectURL(file), gltf => {
+                content.clear();
+                const obj = gltf.scene;
+                // fit the model to the marker size and stand it on the marker (glTF is y-up)
+                const box = new THREE.Box3().setFromObject(obj), size = box.getSize(new THREE.Vector3());
+                const s = (+$('markerLen').value * 1.5) / Math.max(size.x, size.y, size.z);
+                obj.scale.setScalar(s);
+                obj.rotation.x = Math.PI / 2;
+                const centre = box.getCenter(new THREE.Vector3());
+                obj.position.set(-centre.x * s, -centre.z * s, -box.min.y * s);
+                content.add(obj);
+            });
+        };
+
+        // ---------- pose estimation ----------
+        const cvToGl = new THREE.Matrix4().makeScale(1, -1, -1);
+        const targetPos = new THREE.Vector3(), targetQuat = new THREE.Quaternion(), tmpScale = new THREE.Vector3();
+        let lost = 0;
+
+        // Detects all markers, estimates the pose of each one (axes drawn), returns the pose of the anchor
+        // marker (left in rvec / tvec) and the list of all ids.
+        function estimatePoses() {
+            detector.detectMarkers(rgb, corners, ids, rejected);
+            const n = ids.rows, all = Array.from(ids.data32S.slice(0, n));
+            if (n === 0) return { all, pose: null };
+            // IPPE_SQUARE expects the corners in the order (-L/2, L/2), (L/2, L/2), (L/2, -L/2), (-L/2, -L/2),
+            // which is ArUco's corner order
+            const L = +$('markerLen').value;
+            const obj = cv.matFromArray(4, 1, cv.CV_64FC3,
+                [-L / 2, L / 2, 0, L / 2, L / 2, 0, L / 2, -L / 2, 0, -L / 2, -L / 2, 0]);
+            const want = +$('anchorId').value;
+            const anchorIdx = want < 0 ? 0 : all.indexOf(want);
+            if ($('showAxes').checked) cv.drawDetectedMarkers(rgb, corners, ids);
+            const img = new cv.Mat();
+            let pose = null;
+            // the anchor marker goes last, so its pose stays in rvec / tvec
+            const order = [...all.keys()].filter(i => i !== anchorIdx);
+            if (anchorIdx >= 0) order.push(anchorIdx);
+            for (const i of order) {
+                const c = corners.get(i);
+                c.convertTo(img, cv.CV_64FC2); c.delete();
+                if (!cv.solvePnP(obj, img, K, dist, rvec, tvec, false, cv.SOLVEPNP_IPPE_SQUARE)) continue;
+                if ($('showAxes').checked) cv.drawFrameAxes(rgb, K, dist, rvec, tvec, L * 0.75, 2);
+                if (i === anchorIdx) pose = { id: all[i], r: Array.from(rvec.data64F), t: Array.from(tvec.data64F) };
+            }
+            obj.delete(); img.delete();
+            return { all, pose };
+        }
+
+        function applyPose() {
+            cv.Rodrigues(rvec, R);
+            const r = R.data64F, t = tvec.data64F;
+            const m = new THREE.Matrix4().set(
+                r[0], r[1], r[2], t[0],
+                r[3], r[4], r[5], t[1],
+                r[6], r[7], r[8], t[2],
+                0, 0, 0, 1);
+            m.premultiply(cvToGl);
+            m.decompose(targetPos, targetQuat, tmpScale);
+            if (!anchor.visible) { anchor.position.copy(targetPos); anchor.quaternion.copy(targetQuat); }
+            // light smoothing against jitter
+            anchor.position.lerp(targetPos, 0.6);
+            anchor.quaternion.slerp(targetQuat, 0.6);
+            anchor.visible = true;
+        }
+
+        // ---------- frame sources (toggle buttons) ----------
+        const video = document.createElement('video');   // shared by the sample and the camera
+        video.muted = true; video.playsInline = true;
+        const grab = document.createElement('canvas');
+        const grabCtx = grab.getContext('2d', { willReadFrequently: true });
+        let kind = null, generation = 0, lastTime = -1;
+
+        function stop() {
+            generation++;
+            video.pause();
+            if (video.srcObject) { video.srcObject.getTracks().forEach(t => t.stop()); video.srcObject = null; }
+            kind = null;
+            camCalib = null; $('calibNote').hidden = true;          // the sample keeps its FOV-based intrinsics
+            $('btnSample').textContent = 'Play sample'; $('btnCam').textContent = 'Start camera';
+        }
+        async function startSample() {
+            stop();
+            const g = generation;
+            kind = 'sample'; $('btnSample').textContent = 'Stop';
+            // the settings that belong to the sample clip
+            $('dictSel').value = SAMPLE.dict; initAruco();
+            $('markerLen').value = SAMPLE.markerLen; defaultContent();
+            $('fov').value = SAMPLE.fov;
+            $('anchorId').value = SAMPLE.anchorId;                 // id 2 is visible in most frames
+            if (!video.src.endsWith(SAMPLE.url) || video.readyState < 2) {
+                video.loop = true; video.src = SAMPLE.url;
+                await new Promise((ok, fail) => { video.onloadeddata = ok; video.onerror = () => fail(new Error('cannot load ' + SAMPLE.url)); });
+            }
+            if (g !== generation) return;                           // stopped while loading
+            setSize(video.videoWidth, video.videoHeight);
+            lastTime = -1; video.currentTime = 0;
+            await video.play().catch(() => {});
+            nextFrame(() => loop(g));
+        }
+        async function startCamera() {
+            stop();
+            const g = generation;
+            kind = 'camera'; $('btnCam').textContent = 'Stop camera';
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+            } catch (e) { if (g === generation) stop(); $('info').textContent = 'Camera not available: ' + e.message; return; }
+            if (g !== generation) { stream.getTracks().forEach(t => t.stop()); return; }   // stopped while asking
+            video.removeAttribute('src'); video.loop = false; video.srcObject = stream;
+            await video.play();
+            const s = Math.min(1, 640 / video.videoWidth);        // process at most 640 px wide
+            const w = Math.round(video.videoWidth * s), h = Math.round(video.videoHeight * s);
+            // saved camera calibration (if any) instead of the FOV guess, scaled to the processing size
+            camCalib = window.OpenCVCalibration ? window.OpenCVCalibration.load(w, h, video.videoWidth, video.videoHeight) : null;
+            if (window.OpenCVCalibration) { $('calibNote').innerHTML = window.OpenCVCalibration.note(camCalib); $('calibNote').hidden = false; }
+            setSize(w, h);                                          // (calls updateIntrinsics)
+            nextFrame(() => loop(g));
+        }
+        // copies the current video picture into `rgba`; false when there is no new picture yet
+        function grabFrame() {
+            if (kind === 'sample') { if (video.currentTime === lastTime) return false; lastTime = video.currentTime; }
+            grab.width = W; grab.height = H;
+            grabCtx.drawImage(video, 0, 0, W, H);
+            rgba.data.set(grabCtx.getImageData(0, 0, W, H).data);
+            return true;
+        }
+        $('btnSample').onclick = () => kind === 'sample' ? stop() : startSample();
+        $('btnCam').onclick = () => kind === 'camera' ? stop() : startCamera();
+        $('fov').oninput = updateIntrinsics;
+        setSize(W, H);
+        $('btnCam').disabled = $('btnSample').disabled = false;
+
+        // ---------- main loop ----------
+        const info = $('info');
+        const stats = { frames: 0, framesWithMarker: 0, framesWithPose: 0 };
+        // one frame; separate from loop() so it can be driven from the console (window.__step())
+        function step() {
+            if (!kind || !grabFrame()) return false;
+            cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
+            const { all, pose } = estimatePoses();
+            if (pose) { applyPose(); lost = 0; }
+            else if (++lost > 5) anchor.visible = false;
+            cv.imshow(view, rgb);
+            renderer.render(scene, camera);
+            stats.frames++; if (all.length) stats.framesWithMarker++; if (pose) stats.framesWithPose++;
+            info.textContent = (all.length ? `markers ${all.join(', ')}` : 'no marker') +
+                (pose ? `\n3D content on id ${pose.id}: t (m) = [${pose.t.map(v => v.toFixed(3)).join(', ')}]   rvec = [${pose.r.map(v => v.toFixed(3)).join(', ')}]` : '') +
+                `\nframes with a marker ${stats.framesWithMarker} / ${stats.frames}`;
+            window.__debug = { ...stats, ids: all, pose, source: kind };
+            return true;
+        }
+        window.__step = step;
+        // Test hook: process frame i of the sample video exactly once (seek + step), independent of playback speed.
+        window.__sampleFrame = async i => {
+            if (kind !== 'sample') await startSample();
+            video.pause();
+            await new Promise(ok => { video.onseeked = ok; video.currentTime = (i + 0.5) / SAMPLE.fps; });
+            step();
+            return window.__debug;
+        };
+        // requestAnimationFrame, with a timer as fallback: rAF does not fire at all in hidden or background tabs
+        function nextFrame(cb) {
+            let done = false;
+            const run = () => { if (!done) { done = true; cb(); } };
+            requestAnimationFrame(run); setTimeout(run, 40);
+        }
+        function loop(g) {
+            if (g !== generation || !kind) return;          // stopped, or a newer source was started
+            step();
+            nextFrame(() => loop(g));
+        }
+    </script>
+</body>
+
+</html>

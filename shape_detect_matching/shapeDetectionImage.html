@@ -1,128 +1,117 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
-  <meta charset="utf-8">
-  <title>Shapes Recognition from Image in OpenCV.js</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Shape detection · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 540px; }
+        .row figure img, .row figure canvas { width: 100%; }
+    </style>
 </head>
 
 <body>
-  <img src="shapes.jpg">
-  <canvas id="myCanvas"></canvas>
+    <h1>Shape detection</h1>
+    <p class="lead">Threshold the image, find the outlines (contours) of the shapes, and simplify each outline to a
+        polygon with <code>cv.approxPolyDP</code>. The number of corners names the shape; many corners means a circle.</p>
+    <span id="status">Loading OpenCV.js…</span>
 
-  <script type="text/javascript">
-    // Function to be called when OpenCV is ready
-    let opencvjs = document.createElement("script");
-    opencvjs.setAttribute("src", "https://docs.opencv.org/4.8.0/opencv.js");
-    opencvjs.onload = function () {
-      // run the contour detection code
-      cv['onRuntimeInitialized'] = () => {
-        onOpenCvReady()
-      };
-    }
-    document.body.appendChild(opencvjs);
+    <div class="toolbar">
+        <label>Min area <input type="number" id="minArea" value="2000" step="500"></label>
+        <label>Max area <input type="number" id="maxArea" value="20000" step="1000"></label>
+        <label>Your image <input type="file" id="file" accept="image/*"></label>
+    </div>
+    <div class="row">
+        <figure><img id="imageSrc" src="shapes_sheet.jpg" alt="Shapes"><figcaption>Input</figcaption></figure>
+        <figure><canvas id="canvasOutput"></canvas><figcaption>Detected shapes</figcaption></figure>
+    </div>
+    <pre id="info"></pre>
 
-
-    function onOpenCvReady() {
-      // Load the image
-      let imgElement = document.querySelector('img');
-      let src = cv.imread(imgElement);
-
-      // Convert to grayscale
-      let gray = new cv.Mat();
-      cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
-
-      // Apply thresholding to create a binary image
-      let thresh = new cv.Mat();
-      cv.threshold(gray, thresh, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
-
-      // Define kernel for morphological operations
-      let kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
-
-      // Apply morphological opening to remove noise
-      cv.morphologyEx(thresh, thresh, cv.MORPH_OPEN, kernel);
-
-      // Find contours
-      let contours = new cv.MatVector();
-      let hierarchy = new cv.Mat();
-      cv.findContours(thresh, contours, hierarchy, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE);
-
-      // Draw all contours and indicate their area
-      let color = new cv.Scalar(0, 255, 0, 255);
-      for (let i = 0; i < contours.size(); i++) {
-        let area = cv.contourArea(contours.get(i));
-
-        // Show only contours with area specified
-        if (area > 2000 && area < 20000) {
-          cv.drawContours(src, contours, i, color, 2, cv.LINE_8, hierarchy, 0);
-
-          // Approximate polygonal curve for the current contour
-          let approx = new cv.Mat();
-          cv.approxPolyDP(contours.get(i), approx, 0.01 * cv.arcLength(contours.get(i), true), true);
-          let numCorners = approx.rows;
-
-          // Determine the shape of the current contour
-          let shape = "unknown";
-          if (numCorners == 3) {
-            shape = "triangle";
-          } else if (numCorners == 4) {
-            let rect = cv.boundingRect(approx);
-            let aspectRatio = rect.width / rect.height;
-            if (aspectRatio >= 0.95 && aspectRatio <= 1.05) {
-              shape = "square";
-            } else {
-              shape = "rectangle";
-            }
-          } else if (numCorners == 5) {
-            shape = "pentagon";
-          } else if (numCorners == 6) {
-            shape = "hexagon";
-          } else if (numCorners == 7) {
-            shape = "heptagon";
-          } else if (numCorners == 8) {
-            shape = "octagon";
-          } else if (numCorners == 9) {
-            shape = "nonagon";
-          } else if (numCorners == 10) {
-            shape = "decagon";
-          } else if (numCorners == 11) {
-            shape = "hendecagon";
-          } else if (numCorners == 12) {
-            shape = "dodecagon";
-          } else {
-            shape = "circle";
-          }
-
-          // Calculate the center of the contour
-          let moments = cv.moments(contours.get(i));
-          let centerX = moments.m10 / moments.m00;
-          let centerY = moments.m01 / moments.m00;
-
-          // Draw the shape name, number of corners, and area at the center of the contour
-          let text = shape + " (" + numCorners + ")";
-          let fontFace = cv.FONT_HERSHEY_SIMPLEX;
-          let fontScale = 0.5;
-          let thickness = 1;
-          let textOrg = new cv.Point(centerX - 50, centerY);
-          cv.putText(src, text, textOrg, fontFace, fontScale, new cv.Scalar(255, 0, 0, 255), thickness);
+    <script>
+        const $ = id => document.getElementById(id);
+        // cv.imread(<img>) uses the *displayed* size of the image (CSS may shrink it), so read the
+        // image at its natural size through an off-screen canvas instead.
+        function imreadNatural(im) {
+            const c = document.createElement('canvas');
+            c.width = im.naturalWidth; c.height = im.naturalHeight;
+            c.getContext('2d').drawImage(im, 0, 0);
+            return cv.imread(c);
         }
-      }
+        // resolves when every <img> on the page has finished loading
+        const imagesLoaded = () => Promise.all([...document.images].map(im => im.complete ? 0 : new Promise(r => im.onload = im.onerror = r)));
+        // Pipeline: gray -> Otsu threshold -> morphological opening -> contours ->
+        // approxPolyDP (polygon with few vertices) -> name the shape by its number of corners.
+        const NAMES = { 3: 'triangle', 5: 'pentagon', 6: 'hexagon', 7: 'heptagon', 8: 'octagon', 9: 'nonagon', 10: 'decagon', 11: 'hendecagon', 12: 'dodecagon' };
+        let gray, thresh, hierarchy, kernel;    // work buffers, allocated once
+        function detectShapes(src, minArea = 2000, maxArea = 20000) {
+            if (!gray) { gray = new cv.Mat(); thresh = new cv.Mat(); hierarchy = new cv.Mat(); kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3)); }
+            cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+            // Otsu picks the threshold automatically: paper -> white, ink -> black
+            cv.threshold(gray, thresh, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+            cv.morphologyEx(thresh, thresh, cv.MORPH_OPEN, kernel);      // remove speckles
+            const contours = new cv.MatVector();
+            // RETR_CCOMP returns outer boundaries and holes: a filled dark shape is a hole in the white paper,
+            // the white inside of an outlined shape is its own outer boundary. The area filter keeps the shapes.
+            cv.findContours(thresh, contours, hierarchy, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE);
+            const found = [], centres = [];
+            for (let i = 0; i < contours.size(); i++) {
+                const contour = contours.get(i);                 // a new handle: delete it below
+                const area = cv.contourArea(contour);
+                const m = cv.moments(contour);
+                const cx = m.m10 / m.m00, cy = m.m01 / m.m00;
+                // an outlined shape gives two contours (outer edge of the line = hole in the paper, and the
+                // white inside): keep only the first one around each centre
+                const duplicate = centres.some(([x, y]) => Math.hypot(x - cx, y - cy) < 15);
+                if (area > minArea && area < maxArea && !duplicate) {
+                    centres.push([cx, cy]);
+                    cv.drawContours(src, contours, i, [52, 168, 83, 255], 2, cv.LINE_8, hierarchy, 0);
+                    const approx = new cv.Mat();
+                    cv.approxPolyDP(contour, approx, 0.01 * cv.arcLength(contour, true), true);
+                    const n = approx.rows;
+                    let shape = NAMES[n] || 'circle';
+                    if (n === 4) {
+                        const r = cv.boundingRect(approx), aspect = r.width / r.height;
+                        shape = aspect >= 0.95 && aspect <= 1.05 ? 'square' : 'rectangle';
+                    }
+                    const label = `${shape} (${n})`;
+                    cv.putText(src, label, new cv.Point(cx - 4 * label.length, cy), cv.FONT_HERSHEY_SIMPLEX, 0.5, [234, 67, 53, 255], 2);
+                    found.push(shape);
+                    approx.delete();
+                }
+                contour.delete();
+            }
+            contours.delete();
+            return found;
+        }
 
-      // Display the result on an existing canvas element
-      let canvas = document.getElementById("myCanvas");
-      cv.imshow(canvas, src);
+        function run() {
+            const src = imreadNatural($('imageSrc'));
+            const found = detectShapes(src, +$('minArea').value, +$('maxArea').value);
+            cv.imshow('canvasOutput', src);
+            src.delete();
+            $('info').textContent = `${found.length} shapes: ${found.join(', ')}`;
+            window.__debug = { count: found.length, shapes: found };
+        }
 
-      // Free memory
-      gray.delete();
-      thresh.delete();
-      contours.delete();
-      hierarchy.delete();
-
-      // Free the image data from memory after it's displayed
-      src.delete();
-
-    }
-  </script>
+        window.Module = {
+            async onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                await imagesLoaded();
+                run();
+            }
+        };
+        const ready = () => window.cv && cv.Mat;
+        $('minArea').oninput = $('maxArea').oninput = () => ready() && run();
+        $('file').onchange = e => {
+            const f = e.target.files[0]; if (!f) return;
+            $('imageSrc').onload = () => ready() && run();
+            $('imageSrc').src = URL.createObjectURL(f);
+        };
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

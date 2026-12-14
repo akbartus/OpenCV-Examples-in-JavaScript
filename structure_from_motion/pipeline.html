@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SfM + Bundle Adjustment + ICP · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        /* page-local styles */
+        .strip { display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0; }
+        .strip canvas { width: 140px; }
+        #view3d { width: 100%; max-width: 960px; height: 520px; border-radius: var(--radius);
+                  box-shadow: var(--elev-1); background: #101114; overflow: hidden; }
+        #view3d canvas { box-shadow: none; border-radius: 0; max-width: none; }
+        table.stats { border-collapse: collapse; font: 400 13px var(--mono); margin: 8px 0 16px; }
+        table.stats th, table.stats td { border-bottom: 1px solid var(--outline); padding: 4px 12px; text-align: right; }
+        table.stats th:first-child, table.stats td:first-child { text-align: left; }
+        .note { color: var(--on-surface-variant); font-size: 14px; max-width: 960px; }
+        canvas.chart { width: 460px; height: 200px; background: var(--surface); }
+        .views3d label { margin-right: 12px; }
+    </style>
+    <script type="importmap">
+        { "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        } }
+    </script>
+</head>
+<body>
+    <h1>Multi-view 3D reconstruction pipeline: SfM + bundle adjustment + ICP</h1>
+    <p class="lead">A complete sparse reconstruction pipeline in the browser: a match graph over all photos, incremental
+        Structure from Motion, bundle adjustment written in plain JavaScript (sparse Levenberg–Marquardt with the Schur
+        complement and a Huber loss), and ICP to merge two partial reconstructions that live in different frames and scales.
+        A final densification step triangulates almost every pixel with the solved cameras. A synthetic scene with known
+        ground truth shows how accurate each stage really is.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <button id="run" disabled>Run pipeline</button>
+        <label>Dataset <select id="dataset">
+            <option value="synthetic">Synthetic scene (ground truth, 6 views)</option>
+        </select></label>
+        <label>Focal guess f = <input type="range" id="focal" min="0.5" max="2" step="0.001" value="0.804">
+            <span id="focalTxt"></span></label>
+        <label><input type="checkbox" id="optF"> BA also optimises f</label>
+        <label>Huber δ <input type="number" id="huber" min="0.5" max="10" step="0.5" value="2"> px</label>
+    </div>
+
+    <h3>1 · Images and match graph</h3>
+    <div class="strip" id="strip"></div>
+    <div class="row">
+        <div><table class="stats" id="matchMatrix"></table>
+            <p class="note" style="max-width:420px">Cell = matches that survive the ratio test, cross-check and a RANSAC
+                fundamental matrix (1.5 px). Strong cells are the edges of the view graph; the pair with the best
+                baseline among them starts the reconstruction.</p></div>
+    </div>
+
+    <h3>2 · Incremental SfM and bundle adjustment</h3>
+    <table class="stats" id="sfmTable"></table>
+    <figure><canvas class="chart" id="baChart" width="920" height="400"></canvas>
+        <figcaption>Robust cost per observation (Huber, px²) of the final global bundle adjustment, per LM iteration.</figcaption></figure>
+
+    <h3>3 · Merging two partial reconstructions with ICP</h3>
+    <table class="stats" id="icpTable"></table>
+    <figure><canvas class="chart" id="icpChart" width="920" height="400"></canvas>
+        <figcaption>ICP: RMS distance of the kept nearest-neighbour pairs per iteration (units of part A).
+            Blue: started from the RANSAC/Umeyama estimate. Orange: started 4° / 8 % off, as if no shared tracks existed.</figcaption></figure>
+
+    <h3>4 · 3D view</h3>
+    <div class="toolbar views3d" id="views3d">
+        <label><input type="radio" name="v3" value="noba"> SfM before BA</label>
+        <label><input type="radio" name="v3" value="ba" checked> SfM after BA</label>
+        <label><input type="radio" name="v3" value="a"> part A</label>
+        <label><input type="radio" name="v3" value="b"> part B (own frame)</label>
+        <label><input type="radio" name="v3" value="ab0"> A + B before alignment</label>
+        <label><input type="radio" name="v3" value="ab"> A + B after ICP</label>
+        <label><input type="radio" name="v3" value="merged"> merged + BA (sparse)</label>
+        <label><input type="radio" name="v3" value="dense"> dense</label>
+    </div>
+    <div id="view3d"></div>
+    <p class="note">Drag to orbit, scroll to zoom, right-drag to pan. Blue frustum = first camera of that reconstruction.
+        In the A + B views, part A is tinted blue and part B orange.</p>
+
+    <h3>5 · Dense reconstruction</h3>
+    <div class="toolbar">
+        <button id="densify" disabled>Densify again</button>
+        <label>Matcher <select id="denseMethod">
+            <option value="sgbm">rectified StereoSGBM</option>
+            <option value="flow">Farneback optical flow (fallback)</option>
+        </select></label>
+        <label><input type="checkbox" id="denseConsist" checked> keep only points confirmed by 2 photo pairs</label>
+    </div>
+    <table class="stats" id="denseTable"></table>
+    <p class="note">The sparse model has a point only where a keypoint was matched. Densifying uses the solved cameras to
+        find a 3D point for (almost) every pixel. For each pair of neighbouring photos (next and next-but-one), at 640 px width:
+        <b>stereoRectify</b> turns the SfM pose of the pair into two rectifying rotations, so that after
+        <b>initUndistortRectifyMap + remap</b> matching pixels lie on the same image row (the table shows how well the sparse
+        matches line up: a few tenths of a pixel means the poses are good). <b>StereoSGBM</b> (semi-global matching) then finds
+        a disparity per pixel within the range the sparse matches span; its left-right check (disp12MaxDiff = 1), uniqueness
+        ratio and speckle filter drop occlusions, sky and ambiguous texture. <b>reprojectImageTo3D</b> turns disparities into
+        3D points of the rectified camera, which are rotated back and moved into the SfM frame, keeping points in front of both
+        cameras whose rays meet at ≥ 1.5°. All pairs go into a voxel grid (mean position and colour per voxel, voxel = one
+        sampled pixel at the median depth), and a voxel survives only if at least two different photo pairs put points near
+        it. The fallback matcher (Farneback optical flow started from the sparse matches, forward-backward check,
+        triangulation with a 2 px reprojection limit) needs no stereo functions. The result is shown with "dense" in the 3D
+        view above.</p>
+
+    <h3>6 · Ground-truth check</h3>
+    <table class="stats" id="gtTable"></table>
+    <p class="note" id="gtNote">Only for the synthetic scene. Each reconstruction is aligned to the ground truth with a
+        similarity transform (Umeyama on the camera centres), because SfM cannot know the absolute position, orientation and
+        scale. Errors are given in scene units (the cameras are ~7 units from the scene centre) and as % of that distance.
+        Ground-truth 3D points come from ray-casting each keypoint into the rendered three.js scene.</p>
+
+    <pre id="info"></pre>
+
+    <h3>How it works</h3>
+    <p class="note"><b>Bundle adjustment</b> refines all camera poses and 3D points together so that every point reprojects
+        onto its keypoints. Each camera has 6 unknowns (a small rotation applied as R ← exp(δω)·R, and t), each point 3, plus
+        optionally one shared focal length. The 7-DOF gauge (SfM is only defined up to a similarity) is fixed by holding the
+        first camera and the largest translation component of the second. The normal equations have a block-diagonal point
+        part, so the points are eliminated with the <i>Schur complement</i>: only a small dense camera system
+        (6 × #cameras) is solved (JS Cholesky), then the points are back-substituted one by one. A Huber loss down-weights
+        observations with errors above δ. "Local" BA after adding a view optimises only the new camera and the previous one;
+        the "global" BA at the end optimises everything.</p>
+    <p class="note"><b>Why ICP?</b> Real projects are rarely reconstructed in one piece: a building is photographed on
+        different days, a large scene is split into chunks, or a depth sensor delivers separate scans. Each piece has its own
+        coordinate frame and, for photos, its own arbitrary scale. To merge them you need a similarity transform (rotation,
+        translation, scale). If the pieces share tracked features, Umeyama on those 3D–3D correspondences (with RANSAC against
+        bad ones) gives a first estimate. ICP (Iterative Closest Point) then refines it using <i>all</i> points without
+        needing correspondences: pair each point with its nearest neighbour in the other cloud (k-d tree), drop the worst
+        pairs (trimming), solve the best similarity for the pairs (Umeyama), repeat. ICP only converges from a reasonable
+        start, which is why the RANSAC initialisation comes first (on the synthetic scene a start 4° / 8 % off still converges
+        to the same answer in ~75 iterations; 8° / 15 % off did not within 60 and drifted towards a smaller scale, a known
+        bias of trimmed similarity ICP). After merging, a final BA makes the joint model consistent.</p>
+    <p class="note"><b>Limits.</b> No lens distortion model, no loop closure, dense Schur system (fine for tens of cameras,
+        not thousands), numerical robustness kept simple. The synthetic scene uses the true focal length; on the real photos f
+        is a guess (tick "BA also optimises f" to let BA estimate it, which works only with enough baseline).
+        <a href="index.html">The simpler SfM page</a> explains the two-view and PnP steps in more detail.</p>
+    <h3>Credits</h3>
+    <div class="note" id="allCredits"></div>
+    <p class="note">Synthetic-scene textures (graffiti, building, fruits, starry night, chessboard photo) from
+        <a href="https://github.com/opencv/opencv/tree/4.x/samples/data">OpenCV samples/data</a> (Apache 2.0 / BSD).</p>
+
+    <script src="../rapid_3d_tracking/opencv_rapid.js"></script>
+    <script type="module">
+    /* =====================================================================================
+     * Pipeline
+     *  1. features (AKAZE) + all-pairs matching (ratio test, cross-check, RANSAC F) -> tracks
+     *  2. incremental SfM: best pair (recoverPose) -> PnP for every further view -> triangulation
+     *     a) without BA        b) with local BA after each view + global BA at the end
+     *  3. two partial reconstructions (A: first half of the views, B: second half, overlapping),
+     *     Umeyama+RANSAC on shared tracks -> ICP (Sim3, k-d tree, trimmed) -> merge -> global BA
+     *  4. synthetic scene: compare everything with the ground truth after a similarity alignment
+     * The building blocks live in sfm-core.js (SfM) and ba-icp.js (bundle adjustment, ICP).
+     * ===================================================================================== */
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import * as S from './sfm-core.js';
+    import { bundleAdjust, icpSim3, ransacSim3, transformCam } from './ba-icp.js';
+    import { DATASETS } from './datasets.js';
+    import { densify } from './dense.js';
+
+    const $ = id => document.getElementById(id);
+    const tick = () => new Promise(r => setTimeout(r, 0));
+    const fmt = (x, d = 2) => (x == null || isNaN(x)) ? '–' : (+x).toFixed(d);
+    const status = t => { $('status').textContent = t; };
+
+    let data = null, gt = null, results = {};
+
+    // ------------------------------------------------------------------ datasets
+    const loadImage = src => new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = src; });
+    function toCanvas(src) { const c = document.createElement('canvas'); c.width = src.width; c.height = src.height; c.getContext('2d').drawImage(src, 0, 0); return c; }
+
+    async function loadPhotos(set) {   // a real photo set from datasets.js
+        const ims = await Promise.all(set.files.map(f => loadImage(set.dir + f)));
+        return { views: ims.map((im, i) => S.makeView(set.files[i], toCanvas(im))), gt: null, set };
+    }
+
+    // Synthetic scene: textured floor, wall and boxes, rendered by three.js from 6 cameras on an arc.
+    const SYN = { W: 800, H: 600, FOV: 50, N: 6, R: 7, target: new THREE.Vector3(0, 0.6, 0) };
+    async function loadSynthetic() {
+        const loader = new THREE.TextureLoader();
+        const tex = await Promise.all(['tex_graf1', 'tex_starry_night', 'tex_building', 'tex_fruits', 'tex_board']
+            .map(n => loader.loadAsync('images/synthetic/' + n + '.jpg')));
+        tex.forEach(t => { t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; });
+        const mat = t => new THREE.MeshBasicMaterial({ map: t });       // unlit: the photo is the appearance
+        const scene = new THREE.Scene(); scene.background = new THREE.Color(0x777777);
+        const floor = new THREE.Mesh(new THREE.PlaneGeometry(8, 6), mat(tex[0])); floor.rotation.x = -Math.PI / 2; scene.add(floor);
+        const wall = new THREE.Mesh(new THREE.PlaneGeometry(8, 4), mat(tex[1])); wall.position.set(0, 2, -3); scene.add(wall);
+        const box = (w, h, d, t, x, z, ry) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(t)); m.position.set(x, h / 2, z); m.rotation.y = ry; scene.add(m); };
+        box(1.4, 1.6, 1.4, tex[2], -1.6, -0.8, 0.4);
+        box(1.2, 1.0, 1.2, tex[3], 1.4, -0.4, -0.3);
+        box(0.9, 0.7, 0.9, tex[4], 0.1, 0.9, 0.8);
+        scene.updateMatrixWorld(true);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+        renderer.setPixelRatio(1); renderer.setSize(SYN.W, SYN.H, false);
+        const cams = [], views = [];
+        for (let i = 0; i < SYN.N; i++) {
+            const a = THREE.MathUtils.degToRad(-30 + 60 * i / (SYN.N - 1));
+            const cam = new THREE.PerspectiveCamera(SYN.FOV, SYN.W / SYN.H, 0.1, 100);
+            cam.position.set(SYN.R * Math.sin(a), 2.6 + 0.3 * Math.sin(3 * a), SYN.R * Math.cos(a));
+            cam.lookAt(SYN.target); cam.updateMatrixWorld(true);
+            renderer.render(scene, cam);
+            const c = toCanvas(renderer.domElement);
+            // pinhole parameters of the render (OpenCV convention: pixel centres at integer coordinates)
+            views.push(S.makeView(`synthetic_${i + 1}.png`, c, SYN.W / 2 - 0.5, SYN.H / 2 - 0.5));
+            cams.push(cam);
+        }
+        renderer.dispose();
+        const fTrue = (SYN.H / 2) / Math.tan(THREE.MathUtils.degToRad(SYN.FOV / 2));
+        return { views, gt: { scene, cams, fTrue, kTrue: fTrue / Math.max(SYN.W, SYN.H), centers: cams.map(c => c.position.toArray()) } };
+    }
+    // ground-truth 3D point of a track: cast the ray of its first observation into the scene
+    const raycaster = new THREE.Raycaster();
+    function gtPoint(track) {
+        const [v, k] = track.obs[0], V = data.views[v];
+        const ndc = new THREE.Vector2((V.kp[2 * k] + 0.5) / V.w * 2 - 1, -((V.kp[2 * k + 1] + 0.5) / V.h * 2 - 1));
+        raycaster.setFromCamera(ndc, gt.cams[v]);
+        const hit = raycaster.intersectObjects(gt.scene.children, false)[0];
+        return hit ? hit.point.toArray() : null;
+    }
+    function gtErrors(rec) {   // align camera centres (Umeyama) then measure camera and point errors
+        const vs = rec.cams.map((c, v) => c ? v : -1).filter(v => v >= 0);
+        if (vs.length < 3) return null;
+        const T = S.umeyama(vs.map(v => S.camCenter(rec.cams[v])), vs.map(v => gt.centers[v]));
+        const camErr = vs.map(v => S.norm(S.sub(S.applySim(T, S.camCenter(rec.cams[v])), gt.centers[v])));
+        const ptErr = [];
+        rec.X.forEach((X, id) => { if (!X) return; const g = gtPt[id]; if (g) ptErr.push(S.norm(S.sub(S.applySim(T, X), g))); });
+        ptErr.sort((a, b) => a - b);
+        const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+        return { camMean: mean(camErr), camMax: Math.max(...camErr), ptMed: ptErr[ptErr.length >> 1], ptMean: mean(ptErr), n: ptErr.length };
+    }
+    let gtPt = [];
+    // dense points vs ground truth: align with the camera-centre similarity, then cast the ray of the nearest ground-truth
+    // camera through the point's projection; the error is the distance to the surface hit along that ray
+    function gtDense(dense) {
+        const rec = dense.rec, vs = rec.cams.map((c, v) => c ? v : -1).filter(v => v >= 0);
+        const T = S.umeyama(vs.map(v => S.camCenter(rec.cams[v])), vs.map(v => gt.centers[v]));
+        const P = dense.positions, n = P.length / 3, stepN = Math.max(1, Math.floor(n / 3000)), err = [];
+        for (let k = 0; k < n; k += stepN) {
+            const X = S.applySim(T, [P[3 * k], P[3 * k + 1], P[3 * k + 2]]), V = new THREE.Vector3(...X);
+            let best = null, bd = Infinity;
+            for (const v of vs) { const d = V.distanceTo(gt.cams[v].position); if (d < bd) { bd = d; best = v; } }
+            const ndc = V.clone().project(gt.cams[best]);
+            if (Math.abs(ndc.x) > 1 || Math.abs(ndc.y) > 1) continue;
+            raycaster.setFromCamera(new THREE.Vector2(ndc.x, ndc.y), gt.cams[best]);
+            const hit = raycaster.intersectObjects(gt.scene.children, false)[0];
+            if (hit) err.push(hit.point.distanceTo(V));
+        }
+        err.sort((a, b) => a - b);
+        const q = f => err[Math.floor(f * (err.length - 1))];
+        return { n: err.length, med: q(0.5), p90: q(0.9), within1pct: err.filter(e => e < 0.07).length / err.length };
+    }
+
+    // ------------------------------------------------------------------ incremental SfM (+ optional BA)
+    async function incremental(subset, useBA, label, log) {
+        const rec = S.newRec(data, subset, +$('focal').value);
+        const baOpt = { huber: +$('huber').value, optimizeFocal: $('optF').checked };
+        log.push(`[${label}] views ${subset.map(v => v + 1).join(',')}`);
+        S.initialise(rec, log);
+        log.push(`  init pair ${rec.init.map(v => v + 1).join('-')}: ${rec.X.filter(Boolean).length} points`);
+        if (useBA) await bundleAdjust(rec, { ...baOpt, iters: 10, optimizeFocal: false });
+        let v;
+        while ((v = S.nextView(rec)) >= 0) {
+            status(`${label}: adding view ${v + 1} (solvePnPRansac)…`); await tick();
+            const r = S.registerView(rec, v);
+            if (!r.nInl) { log.push(`  view ${v + 1}: PnP failed (${r.nCorr} 2D-3D)`); break; }
+            const nNew = S.triangulateNew(rec, v);
+            let extra = '';
+            if (useBA) {   // local BA: only the new camera and the one registered before it move
+                const prev = rec.order[rec.order.length - 2];
+                const b = await bundleAdjust(rec, { ...baOpt, iters: 5, optimizeFocal: false, free: [v, prev] });
+                extra = `, local BA ${fmt(b.rmsBefore)}→${fmt(b.rmsAfter)} px`;
+            }
+            S.dropOutliers(rec);
+            log.push(`  view ${v + 1}: ${r.nCorr} 2D-3D, ${r.nInl} PnP inliers, ${nNew} new points${extra}`);
+        }
+        S.dropOutliers(rec);
+        rec.statsBeforeGlobal = S.errorStats(rec);
+        if (useBA) {
+            status(`${label}: global bundle adjustment…`); await tick();
+            const b1 = await bundleAdjust(rec, { ...baOpt, iters: 25, onIter: label === 'full' ? c => drawChart($('baChart'), [c], ['cost']) : null });
+            S.dropOutliers(rec);
+            const b2 = await bundleAdjust(rec, { ...baOpt, iters: 10 });
+            S.dropOutliers(rec);
+            rec.baCosts = b1.costs.concat(b2.costs.slice(1));
+            log.push(`  global BA: ${b1.nCams} cams, ${b1.nPts} points, ${b1.nObs} obs, rms ${fmt(b1.rmsBefore)}→${fmt(b2.rmsAfter)} px` + (baOpt.optimizeFocal ? `, f = ${fmt(rec.k, 3)}·max(w,h)` : ''));
+        }
+        rec.stats = S.errorStats(rec);
+        return rec;
+    }
+
+    // ------------------------------------------------------------------ main
+    async function run() {
+        $('run').disabled = true;
+        const log = []; results = {};
+        try {
+            const which = $('dataset').value;
+            status('Preparing images…'); await tick();
+            if (data) data.views.forEach(v => v.desc && v.desc.delete());
+            const ds = which === 'synthetic' ? await loadSynthetic() : await loadPhotos(DATASETS.find(d => d.id === which));
+            const win = ds.set ? ds.set.window : 0, loop = ds.set ? ds.set.loop : false;
+            data = { views: ds.views, pairs: {}, tracks: [], kpTrack: [] }; gt = ds.gt;
+            showStrip();
+            const t0 = performance.now();
+
+            // 1. features + match graph
+            for (const v of data.views) { status(`AKAZE features: ${v.name}…`); await tick(); S.detectFeatures(v, 'akaze', which === 'synthetic' ? 3000 : 5000); }
+            const n = data.views.length;
+            // long sequences: only match photos that are neighbours in capture order
+            for (const [i, j] of S.pairList(n, win, loop)) { status(`Matching ${i + 1} ↔ ${j + 1}…`); await tick(); S.matchPair(data, i, j); }
+            S.buildTracks(data);
+            showMatchMatrix();
+            log.push(`features: ${data.views.map(v => v.kp.length / 2).join(', ')}; tracks: ${data.tracks.length}`);
+            gtPt = gt ? data.tracks.map(gtPoint) : [];
+
+            // 2. SfM without and with BA
+            const all = data.views.map((_, i) => i);
+            results.noba = await incremental(all, false, 'no BA', log);
+            results.ba = await incremental(all, true, 'full', log);
+            drawChart($('baChart'), [results.ba.baCosts], ['cost']);
+
+            // 3. partial reconstructions + ICP
+            const half = Math.ceil(n / 2), A = all.slice(0, half + 1), B = all.slice(half - (n >= 8 ? 2 : 1));   // overlap: 2 views, 3 for long sequences
+            results.a = await incremental(A, true, 'part A', log);
+            results.b = await incremental(B, true, 'part B', log);
+            status('Aligning part B to part A (RANSAC + ICP)…'); await tick();
+            await mergeParts(log);
+
+            // 4. tables
+            showSfmTable(); showIcpTable(); showGtTable();
+            log.push(`total time ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+            $('info').textContent = log.join('\n');
+            show3D();
+            const g = r => gt && gtErrors(r);
+            window.__debug = {
+                dataset: which, views: n, tracks: data.tracks.length,
+                rms: Object.fromEntries(Object.entries(results).filter(([k, r]) => r.stats).map(([k, r]) => [k, +fmt(r.stats.rms, 3)])),
+                points: Object.fromEntries(Object.entries(results).filter(([k, r]) => r.stats).map(([k, r]) => [k, r.stats.nPts])),
+                fullBeforeGlobalRms: +fmt(results.ba.statsBeforeGlobal.rms, 3), mergedBeforeBaRms: +fmt(results.merged.preStats.rms, 3),
+                icp: { shared: results.icp.shared, inliers: results.icp.inliers, scale: +fmt(results.icp.T.s, 4), rms: results.icp.rmsHist.map(x => +x.toPrecision(4)), badStart: { rmsFirst: results.icp.bad.rmsHist[0], rmsLast: results.icp.bad.rmsHist.at(-1), iters: results.icp.bad.rmsHist.length - 1, rotDeg: results.icp.bad.rotDeg, scaleRatio: results.icp.bad.scaleRatio } },
+                baCost: results.ba.baCosts.map(x => +x.toPrecision(4)),
+                gt: gt ? { kTrue: +fmt(gt.kTrue, 4), noba: g(results.noba), ba: g(results.ba), merged: g(results.merged) } : null,
+                kAfter: +fmt(results.ba.k, 4),
+            };
+            status(`Done: ${results.ba.stats.nPts} points, ${results.ba.stats.nCams} cameras, rms ${fmt(results.ba.stats.rms)} px after BA`);
+            await runDense();
+        } catch (e) {
+            console.warn(e);
+            status('Failed: ' + (e.message || e));
+            $('info').textContent = log.join('\n');
+        }
+        $('run').disabled = false;
+    }
+
+    async function mergeParts(log) {
+        const ra = results.a, rb = results.b;
+        // 3D-3D correspondences from tracks reconstructed in both parts
+        const shared = []; ra.X.forEach((X, id) => { if (X && rb.X[id]) shared.push(id); });
+        const PA = ra.X.filter(Boolean), PB = rb.X.filter(Boolean);
+        const radius = pts => { const c = [0, 1, 2].map(a => pts.map(p => p[a]).sort((x, y) => x - y)[pts.length >> 1]);
+            const d = pts.map(p => S.norm(S.sub(p, c))).sort((x, y) => x - y); return d[Math.floor(d.length * 0.9)]; };
+        const thr = 0.03 * radius(PA);
+        const rs = ransacSim3(shared.map(id => rb.X[id]), shared.map(id => ra.X[id]), thr);
+        if (!rs.T) throw new Error('not enough shared points between part A and part B');
+        log.push(`[ICP] ${shared.length} shared tracks, RANSAC-Umeyama inliers ${rs.inliers.length} (thr ${thr.toPrecision(3)}), scale B→A ${fmt(rs.T.s, 4)}`);
+        const icp = await icpSim3(PB, PA, rs.T, { iters: 40, trim: 0.8, onIter: h => drawChart($('icpChart'), [h], ['rms']) });
+        // second experiment: ICP alone from a deliberately wrong start (4 deg rotation, +8 % scale, offset),
+        // i.e. what ICP has to do when no shared tracks are available
+        const Rp = S.expSO3([0.04, 0.05, -0.03]), off = 0.05 * radius(PA);
+        const Tp = { s: rs.T.s * 1.08, R: S.mulMM(Rp, rs.T.R), t: S.mulMV(Rp, rs.T.t).map((x, q) => x + off * [1, -0.5, 0.5][q]) };
+        const icp2 = await icpSim3(PB, PA, Tp, { iters: 100, trim: 0.8 });
+        drawChart($('icpChart'), [icp.rmsHist, icp2.rmsHist], ['from RANSAC', 'from bad start']);
+        const rotDiff = (A, B) => { const D = S.mulMM(A, S.matT(B)); return Math.acos(Math.min(1, (D[0] + D[4] + D[8] - 1) / 2)) * 180 / Math.PI; };
+        log.push(`[ICP] from a bad start (4° / +8 % scale): ${icp2.rmsHist.length - 1} iterations, RMS ${icp2.rmsHist[0].toPrecision(4)} → ${icp2.rmsHist[icp2.rmsHist.length - 1].toPrecision(4)}, ` +
+            `ends ${fmt(rotDiff(icp2.T.R, icp.T.R), 3)}° / scale ${fmt(icp2.T.s / icp.T.s, 4)}× away from the RANSAC-initialised result`);
+        log.push(`[ICP] ${icp.rmsHist.length - 1} iterations, trimmed RMS ${icp.rmsHist[0].toPrecision(4)} → ${icp.rmsHist[icp.rmsHist.length - 1].toPrecision(4)}, scale ${fmt(icp.T.s, 4)}`);
+        // safety check with the known correspondences: on scenes with large depth range and sparse points (e.g. the
+        // drone orbit) nearest-neighbour ICP can slide; then keep the RANSAC-Umeyama transform
+        const sharedRms = T => { const d = rs.inliers.map(k => { const id = shared[k]; return S.norm(S.sub(S.applySim(T, rb.X[id]), ra.X[id])) ** 2; });
+            return Math.sqrt(d.reduce((a, b) => a + b, 0) / Math.max(1, d.length)); };
+        const e0 = sharedRms(rs.T), e1 = sharedRms(icp.T);
+        if (e1 > 1.1 * e0) { log.push(`[ICP] made the shared-track error worse (${e0.toPrecision(3)} → ${e1.toPrecision(3)}): keeping the RANSAC-Umeyama transform`); icp.T = rs.T; }
+        else log.push(`[ICP] shared-track error ${e0.toPrecision(3)} → ${e1.toPrecision(3)}`);
+        results.icp = { shared: shared.length, inliers: rs.inliers.length, T0: rs.T, T: icp.T, rmsHist: icp.rmsHist, thr, bad: { rmsHist: icp2.rmsHist, rotDeg: rotDiff(icp2.T.R, icp.T.R), scaleRatio: icp2.T.s / icp.T.s } };
+
+        // merge: A stays, B-only cameras and points are moved into A's frame
+        const m = S.cloneRec(ra);
+        m.subset = new Set(data.views.map((_, i) => i));
+        rb.cams.forEach((c, v) => { if (c && !m.cams[v]) { m.cams[v] = transformCam(c, icp.T); m.order.push(v); } });
+        rb.X.forEach((X, id) => {
+            if (!X) return;
+            if (!m.X[id]) m.X[id] = S.applySim(icp.T, X);
+            rb.bad[id].forEach(v => m.bad[id].add(v));
+        });
+        S.dropOutliers(m, 3 * S.REPROJ_MAX);    // generous: the merge is not BA-consistent yet
+        m.preStats = S.errorStats(m);
+        status('Global bundle adjustment of the merged model…'); await tick();
+        const b = await bundleAdjust(m, { huber: +$('huber').value, iters: 20, optimizeFocal: $('optF').checked });
+        S.dropOutliers(m);
+        await bundleAdjust(m, { huber: +$('huber').value, iters: 5, optimizeFocal: $('optF').checked });
+        m.stats = S.errorStats(m);
+        log.push(`[merged] ${m.stats.nCams} cams, rms ${fmt(m.preStats.rms)} px (after merge) → ${fmt(m.stats.rms)} px (after BA), ${m.stats.nPts} points`);
+        results.merged = m;
+        results.bAligned = { ...rb, X: rb.X.map(X => X && S.applySim(icp.T, X)), cams: rb.cams.map(c => c && transformCam(c, icp.T)) };
+        results.bInit = { ...rb, X: rb.X.map(X => X && S.applySim(rs.T, X)) };
+    }
+
+    // ------------------------------------------------------------------ tables + charts
+    function showStrip() {
+        $('strip').innerHTML = '';
+        data.views.forEach((v, i) => {
+            const fig = document.createElement('figure'), c = toCanvas(v.canvas), cap = document.createElement('figcaption');
+            cap.textContent = `${i + 1}. ${v.name}`; fig.append(c, cap); $('strip').append(fig);
+        });
+    }
+    function showMatchMatrix() {
+        const n = data.views.length, max = Math.max(1, ...Object.values(data.pairs).map(p => p.inl.length));
+        let h = '<tr><th></th>' + data.views.map((_, i) => `<th>${i + 1}</th>`).join('') + '</tr>';
+        for (let i = 0; i < n; i++) {
+            h += `<tr><th>${i + 1}</th>`;
+            for (let j = 0; j < n; j++) {
+                if (i === j) { h += '<td>·</td>'; continue; }
+                const pr = S.getPair(data, i, j);
+                if (!pr) { h += '<td>–</td>'; continue; }   // not matched (not neighbours)
+                const c = pr.inl.length, a = (0.08 + 0.6 * c / max).toFixed(2);
+                h += `<td style="background:rgba(26,115,232,${a})">${c}</td>`;
+            }
+            h += '</tr>';
+        }
+        $('matchMatrix').innerHTML = h;
+    }
+    function showSfmTable() {
+        const row = (name, r, before) => `<tr><td>${name}</td><td>${r.stats.nCams}</td><td>${r.stats.nPts}</td><td>${r.stats.nObs}</td>` +
+            `<td>${before ? fmt(before.rms, 3) : '–'}</td><td>${fmt(r.stats.rms, 3)}</td><td>${r.stats.perView.map(e => fmt(e)).join(' / ')}</td></tr>`;
+        $('sfmTable').innerHTML = '<tr><th>reconstruction</th><th>cams</th><th>points</th><th>obs</th><th>rms before global BA</th><th>rms final [px]</th><th>mean error per view [px]</th></tr>' +
+            row('PnP + triangulation, no BA', results.noba) + row('local BA + global BA', results.ba, results.ba.statsBeforeGlobal) +
+            row('part A (BA)', results.a, results.a.statsBeforeGlobal) + row('part B (BA)', results.b, results.b.statsBeforeGlobal) +
+            row('merged A+B (ICP) + BA', results.merged, results.merged.preStats);
+    }
+    function showIcpTable() {
+        const I = results.icp, h = I.rmsHist;
+        $('icpTable').innerHTML = '<tr><th>step</th><th>value</th></tr>' +
+            `<tr><td>tracks reconstructed in both parts</td><td>${I.shared}</td></tr>` +
+            `<tr><td>RANSAC inliers (Umeyama, thr ${I.thr.toPrecision(3)})</td><td>${I.inliers}</td></tr>` +
+            `<tr><td>scale B → A (RANSAC / after ICP)</td><td>${fmt(I.T0.s, 4)} / ${fmt(I.T.s, 4)}</td></tr>` +
+            `<tr><td>ICP trimmed RMS first → last</td><td>${h[0].toPrecision(4)} → ${h[h.length - 1].toPrecision(4)}</td></tr>` +
+            `<tr><td>ICP iterations</td><td>${h.length - 1}</td></tr>` +
+            `<tr><td>ICP from a bad start (4°, +8 % scale): RMS first → last</td><td>${I.bad.rmsHist[0].toPrecision(4)} → ${I.bad.rmsHist[I.bad.rmsHist.length - 1].toPrecision(4)} (${I.bad.rmsHist.length - 1} it.)</td></tr>` +
+            `<tr><td>… final difference to the RANSAC-initialised result</td><td>${fmt(I.bad.rotDeg, 3)}°, scale ×${fmt(I.bad.scaleRatio, 4)}</td></tr>` +
+            `<tr><td>merged reprojection rms (before / after BA)</td><td>${fmt(results.merged.preStats.rms, 3)} / ${fmt(results.merged.stats.rms, 3)} px</td></tr>`;
+    }
+    function showGtTable() {
+        if (!gt) { $('gtTable').innerHTML = '<tr><td>No ground truth for real photos: switch to the synthetic scene.</td></tr>'; return; }
+        const row = (name, r) => { const e = gtErrors(r); if (!e) return `<tr><td>${name}</td><td colspan="5">–</td></tr>`;
+            const pc = x => (100 * x / SYN.R).toFixed(2) + ' %';
+            return `<tr><td>${name}</td><td>${fmt(e.camMean, 4)} (${pc(e.camMean)})</td><td>${fmt(e.camMax, 4)}</td><td>${fmt(e.ptMed, 4)} (${pc(e.ptMed)})</td><td>${fmt(e.ptMean, 4)}</td><td>${e.n}</td></tr>`; };
+        $('gtTable').innerHTML = '<tr><th>reconstruction</th><th>camera pos. error mean</th><th>max</th><th>point error median</th><th>mean</th><th>points</th></tr>' +
+            row('no BA', results.noba) + row('local + global BA', results.ba) + row('merged A+B (ICP) + BA', results.merged) +
+            `<tr><td colspan="6">true f = ${fmt(gt.fTrue, 1)} px = ${fmt(gt.kTrue, 4)}·max(w,h); f used / after BA = ${fmt(+$('focal').value, 3)} / ${fmt(results.ba.k, 4)}</td></tr>`;
+    }
+    function drawChart(c, series, names) {
+        const g = c.getContext('2d'), W = c.width, H = c.height, pad = { l: 90, r: 20, t: 20, b: 50 };
+        const css = getComputedStyle(document.body), fg = css.getPropertyValue('--on-surface-variant') || '#555';
+        g.clearRect(0, 0, W, H);
+        const all = series.flat().filter(isFinite);
+        if (!all.length) return;
+        let lo = Math.min(...all), hi = Math.max(...all); if (hi - lo < 1e-12) { hi += 1e-6; lo -= 1e-6; }
+        const n = Math.max(...series.map(s => s.length));
+        const logY = lo > 0 && hi / lo > 20;                       // log scale when values span decades
+        const tf = v => logY ? Math.log10(v) : v, tlo = tf(lo), thi = tf(hi);
+        const X = i => pad.l + (W - pad.l - pad.r) * (n > 1 ? i / (n - 1) : 0.5), Y = v => pad.t + (H - pad.t - pad.b) * (1 - (tf(v) - tlo) / (thi - tlo));
+        g.strokeStyle = fg; g.fillStyle = fg; g.lineWidth = 1; g.font = '22px Roboto, sans-serif';
+        g.beginPath(); g.moveTo(pad.l, pad.t); g.lineTo(pad.l, H - pad.b); g.lineTo(W - pad.r, H - pad.b); g.stroke();
+        g.textAlign = 'right'; g.fillText(hi.toPrecision(3), pad.l - 8, pad.t + 8); g.fillText(lo.toPrecision(3), pad.l - 8, H - pad.b);
+        if (logY) { g.textAlign = 'left'; g.fillText('log scale', pad.l + 8, pad.t + 8); }
+        g.textAlign = 'center'; g.fillText('iteration', (W + pad.l) / 2, H - 12); g.fillText('0', X(0), H - pad.b + 24); g.fillText(String(n - 1), X(n - 1), H - pad.b + 24);
+        const colors = ['#1a73e8', '#e37400'];
+        series.forEach((s, k) => {
+            g.strokeStyle = g.fillStyle = colors[k]; g.lineWidth = 3; g.beginPath();
+            s.forEach((v, i) => i ? g.lineTo(X(i), Y(v)) : g.moveTo(X(i), Y(v))); g.stroke();
+            s.forEach((v, i) => { g.beginPath(); g.arc(X(i), Y(v), 5, 0, 7); g.fill(); });
+        });
+    }
+
+    // ------------------------------------------------------------------ three.js view
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    const scene = new THREE.Scene(), cam3 = new THREE.PerspectiveCamera(50, 16 / 9, 0.001, 1000);
+    const controls = new OrbitControls(cam3, renderer.domElement); controls.enableDamping = true;
+    scene.background = new THREE.Color(0x101114);
+    $('view3d').append(renderer.domElement);
+    function resize3D() {
+        const el = $('view3d'), w = el.clientWidth, h = el.clientHeight;
+        renderer.setPixelRatio(Math.min(2, devicePixelRatio)); renderer.setSize(w, h, false);
+        renderer.domElement.style.width = w + 'px'; renderer.domElement.style.height = h + 'px';
+        cam3.aspect = w / h; cam3.updateProjectionMatrix();
+    }
+    addEventListener('resize', resize3D); resize3D();
+    (function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, cam3); })();
+
+    const cv2three = p => new THREE.Vector3(p[0], -p[1], -p[2]);   // OpenCV (y down, z forward) -> three.js
+
+    // Orbit shots (drone circling a building, walking round an object): the optical axes of the cameras cross near the
+    // subject. Least-squares point closest to all axes = what the photographer circled; null for forward/parallel motion.
+    function orbitFocus(cams) {   // cams: [{ C: centre, d: viewing direction }] (world, OpenCV axes)
+        if (cams.length < 3) return null;
+        const m = [0, 1, 2].map(a => cams.reduce((s, c) => s + c.d[a], 0)), mn = Math.hypot(...m);
+        const spread = cams.reduce((s, c) => s + Math.acos(Math.min(1, (c.d[0] * m[0] + c.d[1] * m[1] + c.d[2] * m[2]) / mn)), 0) / cams.length;
+        if (spread < 8 * Math.PI / 180) return null;
+        const A = [0, 0, 0, 0, 0, 0, 0, 0, 0], b = [0, 0, 0];
+        for (const { C, d } of cams) for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+            const P = (r === c ? 1 : 0) - d[r] * d[c]; A[3 * r + c] += P; b[r] += P * C[c];
+        }
+        const det = M => M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6]);
+        const D = det(A); if (Math.abs(D) < 1e-9) return null;
+        const P = [0, 1, 2].map(k => det(A.map((x, i) => (i % 3 === k ? b[(i / 3) | 0] : x))) / D);   // Cramer's rule
+        const dist = cams.map(({ C, d }) => (P[0] - C[0]) * d[0] + (P[1] - C[1]) * d[1] + (P[2] - C[2]) * d[2]);
+        if (dist.some(x => x <= 0)) return null;   // subject must be in front of every camera
+        return { P, r: dist.slice().sort((x, y) => x - y)[dist.length >> 1] };
+    }
+    // ------------------------------------------------------------------ densification (dense.js)
+    async function runDense() {
+        const rec = results.merged || results.ba;
+        if (!rec) return;
+        $('densify').disabled = true;
+        const cams = data.views.map((V, v) => rec.cams[v] ? { canvas: V.canvas, pixels: V.pixels, w: V.w, h: V.h,
+            f: S.focal(rec, v), cx: V.cx, cy: V.cy, R: rec.cams[v].R, t: rec.cams[v].t } : null);
+        const reg = cams.map((c, v) => c ? v : -1).filter(v => v >= 0), pairs = [];
+        for (let k = 0; k < reg.length; k++) for (const d of [1, 2]) if (k + d < reg.length) pairs.push([reg[k], reg[k + d]]);
+        const seeds = (i, j) => {   // sparse matches of the pair = tracks seen in both photos
+            const out = [], A = data.views[i].kp, B = data.views[j].kp;
+            for (const tr of data.tracks) {
+                const a = tr.obs.find(o => o[0] === i), b = tr.obs.find(o => o[0] === j);
+                if (a && b) out.push([A[2 * a[1]], A[2 * a[1] + 1], B[2 * b[1]], B[2 * b[1] + 1]]);
+            }
+            return out;
+        };
+        status('Densifying…'); await tick();
+        const res = await densify(cams, pairs, seeds, { minPairs: $('denseConsist').checked ? 2 : 1, method: $('denseMethod').value,
+            onPair: async (k, n) => { status(`Densifying: pair ${k + 1} / ${n}…`); await tick(); } });
+        res.rec = rec; results.dense = res;
+        const st = res.stats, sparseN = rec.X.filter(Boolean).length, sgbm = st.method.includes('SGBM');
+        const g = gt ? gtDense(res) : null;
+        $('denseTable').innerHTML = `<tr><th>pair</th><th>grid pixels</th><th>${sgbm ? 'valid disparity (L-R checked)' : 'pass forward-backward'}</th>` +
+            `<th>pass geometry</th><th>${sgbm ? 'sparse matches: row error after rectification' : 'median reproj. error'}</th>${sgbm ? '<th>disparity range</th>' : ''}</tr>` +
+            st.pairs.map(p => p.skipped ? `<tr><td>${p.i + 1}–${p.j + 1}</td><td colspan="${sgbm ? 5 : 4}">skipped: ${p.skipped}</td></tr>` :
+                `<tr><td>${p.i + 1}–${p.j + 1}</td><td>${p.samples}</td><td>${p.fbOk} (${fmt(100 * p.fbOk / p.samples, 0)} %)</td><td>${p.kept}</td><td>${fmt(p.medErr, 2)} px</td>` +
+                (sgbm ? `<td>${p.fallback ? 'flow fallback (' + p.fallback + ')' : `${p.range[0]} … ${p.range[0] + p.range[1]}${p.vertical ? ' (vertical)' : ''}`}</td>` : '') + '</tr>').join('') +
+            `<tr><th colspan="5">sparse model ${sparseN} points → ${st.raw} triangulated pixels → ${st.voxels} voxels → <b>${st.kept} dense points</b>` +
+            ` after the 2-pair check · voxel ${st.voxel.toPrecision(3)} units · ${(st.ms / 1000).toFixed(1)} s · ${st.method}</th></tr>` +
+            (g ? `<tr><th colspan="6">ground truth (synthetic scene, ${g.n} sampled dense points): median distance to the true surface ` +
+                `${fmt(g.med, 3)} units (${fmt(100 * g.med / 7, 2)} % of the 7-unit camera distance), 90 % below ${fmt(g.p90, 3)}; ` +
+                `${fmt(100 * g.within1pct, 0)} % within 0.07 (1 %)</th></tr>` : '');
+        window.__debug && (window.__debug.dense = { method: st.method, gt: g, sparse: sparseN, raw: st.raw, voxels: st.voxels, kept: st.kept, ms: Math.round(st.ms),
+            pairs: st.pairs.map(p => p.skipped ? [p.i, p.j, p.skipped] : [p.i, p.j, p.samples, p.fbOk, p.kept, p.medErr && +p.medErr.toFixed(3), p.fallback ? "flow" : p.vertical ? "V" : ""]) });
+        document.querySelector('input[name=v3][value=dense]').checked = true;
+        show3D();
+        status(`Done: ${sparseN} sparse → ${st.kept} dense points, ${reg.length} cameras (densify ${(st.ms / 1000).toFixed(1)} s)`);
+        $('densify').disabled = false;
+    }
+
+    let group = null;
+    function addRec(rec, tint, s, clip, noPoints) {
+        const pos = [], col = [];
+        if (!noPoints) rec.X.forEach((X, id) => {
+            if (!X || (clip && S.norm(S.sub(X, clip.P)) > clip.cut)) return;
+            pos.push(...cv2three(X).toArray());
+            const c = data.tracks[id].color.map(x => x / 255);
+            col.push(...(tint ? c.map((x, q) => 0.35 * x + 0.65 * tint[q]) : c));
+        });
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+        group.add(new THREE.Points(geo, new THREE.PointsMaterial({ size: s / 6 * (clip ? clip.size : 1), vertexColors: true })));
+        rec.cams.forEach((c, v) => {
+            if (!c) return;
+            const V = data.views[v], f = S.focal(rec, v), C = S.camCenter(c), Rt = S.matT(c.R);
+            const corner = (u, w) => { const d = S.mulMV(Rt, [(u - V.cx) / f * s, (w - V.cy) / f * s, s]); return cv2three([C[0] + d[0], C[1] + d[1], C[2] + d[2]]); };
+            const c0 = cv2three(C), q = [corner(0, 0), corner(V.w, 0), corner(V.w, V.h), corner(0, V.h)];
+            const seg = [c0, q[0], c0, q[1], c0, q[2], c0, q[3], q[0], q[1], q[1], q[2], q[2], q[3], q[3], q[0]];
+            const color = v === rec.init[0] ? 0x4285f4 : (tint ? new THREE.Color(...tint) : 0xfbbc04);
+            group.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(seg), new THREE.LineBasicMaterial({ color })));
+        });
+    }
+    function show3D() {
+        if (!results.ba) return;
+        const mode = document.querySelector('input[name=v3]:checked').value;
+        if (group) { scene.remove(group); group.traverse(o => { o.geometry && o.geometry.dispose(); o.material && o.material.dispose(); }); }
+        group = new THREE.Group(); scene.add(group);
+        const dense = mode === 'dense' && results.dense;
+        const list = { noba: [[results.noba]], ba: [[results.ba]], a: [[results.a]], b: [[results.b]], merged: [[results.merged]], dense: [[dense ? dense.rec : results.merged]],
+            ab0: [[results.a, [0.26, 0.52, 0.96]], [results.b, [0.98, 0.6, 0.1]]], ab: [[results.a, [0.26, 0.52, 0.96]], [results.bAligned, [0.98, 0.6, 0.1]]] }[mode];
+        // size from the first reconstruction (robust radius around the median)
+        // orbit sets: centre on the circled subject and hide far background beyond the camera ring
+        const r0 = list[0][0], focus = orbitFocus(r0.cams.filter(Boolean).map(c => ({ C: S.camCenter(c), d: Array.from(c.R).slice(6, 9) })));
+        const pts = r0.X.filter(Boolean), med = focus ? focus.P : [0, 1, 2].map(a => pts.map(p => p[a]).sort((x, y) => x - y)[pts.length >> 1]);
+        const d = pts.map(p => S.norm(S.sub(p, med))).sort((x, y) => x - y), r90 = focus ? 0.5 * focus.r : d[Math.floor(d.length * 0.9)] || 1;
+        list.forEach(([r, tint]) => addRec(r, tint, r90 * 0.12, focus && { P: focus.P, cut: 1.1 * focus.r, size: 1.6 }, !!dense));
+        if (dense) {   // dense points (OpenCV -> three.js axes), clipped like the sparse ones
+            const P = dense.positions, pos = [], col = [];
+            for (let n = 0; n < P.length; n += 3) {
+                if (focus && Math.hypot(P[n] - focus.P[0], P[n + 1] - focus.P[1], P[n + 2] - focus.P[2]) > 1.1 * focus.r) continue;
+                pos.push(P[n], -P[n + 1], -P[n + 2]); col.push(dense.colors[n], dense.colors[n + 1], dense.colors[n + 2]);
+            }
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+            geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+            group.add(new THREE.Points(geo, new THREE.PointsMaterial({ size: 1.2 * dense.stats.voxel, vertexColors: true })));
+        }
+        const C0 = S.camCenter(r0.cams[r0.init[0]]);
+        const target = focus ? cv2three(med) : cv2three(med).lerp(cv2three(C0), 0.3);
+        controls.target.copy(target);
+        const Rt0 = S.matT(r0.cams[r0.init[0]].R), up = cv2three(S.mulMV(Rt0, [0, -1, 0])), right = cv2three(S.mulMV(Rt0, [1, 0, 0]));
+        let dir = cv2three(C0).sub(target).normalize().multiplyScalar(0.5).addScaledVector(up, 0.6).addScaledVector(right, 0.6).normalize();
+        if (focus) {   // orbit: look down on the subject from above the ring of cameras (mean camera "up")
+            const upMean = new THREE.Vector3();
+            r0.cams.forEach(c => c && upMean.add(cv2three(S.mulMV(S.matT(c.R), [0, -1, 0]))));
+            dir = upMean.normalize().multiplyScalar(0.8).add(cv2three(C0).sub(target).normalize()).normalize();
+        }
+        cam3.position.copy(target).addScaledVector(dir, focus ? 2.6 * focus.r : 1.6 * Math.max(r90, S.norm(S.sub(C0, med))));
+        cam3.near = r90 / 1000; cam3.far = r90 * 200; cam3.updateProjectionMatrix(); controls.update();
+    }
+
+    // ------------------------------------------------------------------ UI
+    const updFocal = () => { $('focalTxt').textContent = (+$('focal').value).toFixed(3) + ' × max(w,h)'; };
+    $('focal').oninput = updFocal;
+    $('dataset').onchange = () => {   // synthetic: true focal known (643.4 px = 0.804 x 800); real photos: a guess
+        const set = DATASETS.find(d => d.id === $('dataset').value);
+        $('focal').value = set ? set.focal : 0.804; updFocal();
+    };
+    $('run').onclick = run;
+    $('densify').onclick = () => runDense().catch(e => { console.warn(e); status('Densify failed: ' + (e.message || e)); });
+    // real photo sets offered here: those flagged for the pipeline (more views make BA and ICP interesting)
+    DATASETS.filter(d => d.pipeline !== false).forEach(d => $('dataset').insertAdjacentHTML('beforeend', `<option value="${d.id}">${d.title}</option>`));
+    $('allCredits').innerHTML = DATASETS.filter(d => d.pipeline !== false).map(d => `<p><b>${d.title}</b>: ${d.credit}</p>`).join('');
+    document.querySelectorAll('input[name=v3]').forEach(r => r.onchange = show3D);
+    updFocal();
+
+    window.cv = await window.cv;   // the custom build exports a Promise
+    status('OpenCV.js is ready');
+    $('run').disabled = false;
+    window.pipeline = { run, runDense, get results() { return results; }, get data() { return data; }, get gt() { return gt; }, S, bundleAdjust };
+    run();
+    </script>
+</body>
+</html>

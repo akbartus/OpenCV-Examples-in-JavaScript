@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html>
+<!-- Background removal with GrabCut, minimal version. Needs grabcut_cat.jpg next to this file. -->
+<head><meta charset="utf-8"><title>GrabCut (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="img" src="grabcut_cat.jpg" hidden>
+<p id="info">Running GrabCut...</p>
+<canvas id="input"></canvas> <canvas id="out"></canvas>
+
+<script>
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));   // wait for the image
+    const full = cv.imread('img');
+
+    // 1. GrabCut cost grows with the pixel count: work on a copy at most 640 px wide.
+    //    It also needs a 3-channel image (CV_8UC3), not RGBA.
+    const s = Math.min(1, 640 / Math.max(full.cols, full.rows)), img = new cv.Mat();
+    cv.resize(full, img, new cv.Size(Math.round(full.cols * s), Math.round(full.rows * s)), 0, 0, cv.INTER_AREA);
+    cv.cvtColor(img, img, cv.COLOR_RGBA2RGB);
+    full.delete();
+
+    // 2. a rough box around the object: everything outside it is surely background
+    const rect = new cv.Rect(Math.round(img.cols * 0.22), Math.round(img.rows * 0.33), Math.round(img.cols * 0.5), Math.round(img.rows * 0.38));
+
+    // 3. GrabCut fits colour models (Gaussian mixtures) to the inside and outside of the box and solves a
+    //    graph cut, 5 iterations. Result: mask with GC_BGD / GC_FGD / GC_PR_BGD / GC_PR_FGD per pixel.
+    const mask = new cv.Mat(), bgdModel = new cv.Mat(), fgdModel = new cv.Mat();
+    const t0 = performance.now();
+    cv.grabCut(img, mask, rect, bgdModel, fgdModel, 5, cv.GC_INIT_WITH_RECT);
+    // (To refine: paint cv.GC_FGD / cv.GC_BGD into `mask` with cv.circle and call grabCut again with
+    //  cv.GC_INIT_WITH_MASK, reusing the same bgdModel / fgdModel.)
+
+    // 4. cut-out: RGBA copy whose alpha is 255 where the mask says (probably) foreground, else 0
+    const out = new cv.Mat();
+    cv.cvtColor(img, out, cv.COLOR_RGB2RGBA);
+    for (let i = 0; i < mask.data.length; i++)
+        if (mask.data[i] === cv.GC_BGD || mask.data[i] === cv.GC_PR_BGD) out.data[4 * i + 3] = 0;
+    cv.imshow('out', out);
+
+    cv.rectangle(img, new cv.Point(rect.x, rect.y), new cv.Point(rect.x + rect.width, rect.y + rect.height), [26, 115, 232, 255], 3);
+    cv.imshow('input', img);
+    document.getElementById('info').textContent = `GrabCut took ${(performance.now() - t0).toFixed(0)} ms on ${img.cols} x ${img.rows}`;
+    [img, mask, bgdModel, fgdModel, out].forEach(m => m.delete());   // 5. free everything
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

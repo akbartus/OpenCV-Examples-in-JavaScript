@@ -1,0 +1,1115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Deformable Surface Tracking · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        #targetPreview { width: 200px; }
+        figure > .stage { align-self: flex-start; }   /* keep the overlay exactly on top of the frame */
+        figure { max-width: 640px; }
+        .credit { font-size: 12px; color: var(--on-surface-variant); max-width: 860px; }
+    </style>
+</head>
+<body>
+    <h1>Deformable (bending) surface tracking</h1>
+    <p class="lead">Tracks a page or cloth that bends with a 12×8 triangle mesh. Lucas-Kanade points predict the
+        motion from frame to frame; then the reference image itself is aligned to every frame through the mesh
+        (dense Gauss-Newton registration on colour features, plus the page outline), so the mesh does not drift.
+        An overlay image is re-textured onto the mesh triangle by triangle.</p>
+    <span id="status">Loading OpenCV.js…</span>
+    <div class="toolbar">
+        <button id="btnSample" disabled>Play sample</button>
+        <label>Sample
+            <select id="sampleSel">
+                <option value="flag">Real video: waving flag</option>
+                <option value="synth">Synthetic bend (with ground truth)</option>
+            </select>
+        </label>
+        <button id="btnPause" class="outlined" disabled>Pause</button>
+        <button id="btnCam" class="outlined" disabled>Camera</button>
+        <button id="btnReset" class="outlined" disabled>Re-detect</button>
+        <label>Target image <input type="file" id="targetFile" accept="image/*"></label>
+        <label>Show
+            <select id="mode">
+                <option value="both">Texture + mesh</option>
+                <option value="model">Reference warped by the mesh</option>
+                <option value="mesh">Mesh only</option>
+                <option value="texture">Texture only</option>
+                <option value="none">Nothing</option>
+            </select>
+        </label>
+        <label><input type="checkbox" id="chkPts"> Tracked points</label>
+        <label><input type="checkbox" id="chkGt" checked> Ground truth (synthetic)</label>
+    </div>
+    <div class="row">
+        <figure>
+            <div class="stage"><canvas id="view" width="640" height="480"></canvas><canvas id="overlay" width="640" height="480"></canvas></div>
+            <figcaption>Frame with the fitted mesh (orange), Lucas-Kanade points (green) and, in the synthetic sample, the true mesh (white dots)</figcaption>
+        </figure>
+        <figure>
+            <canvas id="targetPreview"></canvas>
+            <figcaption>Reference image (print it for camera mode)</figcaption>
+        </figure>
+    </div>
+    <pre id="info"></pre>
+    <p class="credit" id="credit">Real sample: <a href="https://commons.wikimedia.org/wiki/File:Bandera_de_M%C3%A9xico_ondeante.webm">"Bandera de México ondeante"</a>
+        by Diegoromch, <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>, via Wikimedia Commons; cropped, scaled to
+        640×480, re-encoded (H.264, no audio). Reference image: frame 290 of the same clip, flag rectified to 500×300 with a
+        4-point perspective warp (same licence). Synthetic sample: <code>butterfly.jpg</code> (the bent page) and
+        <code>leuvenA.jpg</code> (the background) from the OpenCV samples (Apache-2.0), background scaled to 640×480.</p>
+    <p><b>Limitations.</b> This is a 2D image-space mesh, not a 3D surface: it cannot show a fold that hides part
+        of the page (the hidden part is squeezed into a thin strip or flips), so the overlay is wrong there. The
+        dense registration needs some texture or colour edges: inside a plain colour band only the band edges and
+        the page outline say where the mesh is, the smoothness terms fill in the rest. Shading changes are reduced
+        (chromaticity channels, a brightness gain, robust weights) but not removed. Detection uses ORB on the
+        reference, so the first lock needs the textured part (here the emblem) clearly visible. On the real flag
+        clip (482 frames) the mesh is on the flag in 79 % of the frames (10 re-detections, longest run 109
+        frames); where independent AKAZE matches can be checked, 70 % of those frames are within 5 px (median
+        3.0 px). The fly end of the flag (red band) is the weak part: when it folds or turns away the mesh often
+        stops short of it, and when the flag turns almost edge-on the page is lost until it opens again. The AKAZE
+        matches sit mostly on the emblem, so they say little about the band regions. The synthetic sample (a real
+        photo warped with a known function) has exact ground truth: mean vertex error 1.0 px over 300 frames,
+        so its numbers are optimistic compared with a real camera.</p>
+    <video id="video" muted playsinline hidden></video>
+
+    <script>
+        /* ---------------------------------------------------------------------------------------------
+         * Deformable mesh tracking: frame-to-frame prediction + model-to-frame dense registration
+         *
+         *  MESH     A regular GX x GY vertex grid over the reference image; every cell = two triangles. A
+         *           reference point x lies in a fixed triangle with fixed barycentric weights (b0,b1,b2), so
+         *           its position in the frame is  W(x; V) = b0*V_a + b1*V_b + b2*V_c.
+         *
+         *  DETECT   ORB features of the reference are matched to the frame (ratio test), a homography is
+         *           found with RANSAC and the reference grid mapped through it is a first guess. It is only
+         *           used if the dense registration below then agrees with the frame (see QUALITY).
+         *
+         *  PREDICT  Shi-Tomasi corners on the page (with the reference colour at their mesh position) are
+         *           attached to the mesh by barycentric weights and moved by pyramidal Lucas-Kanade with a
+         *           forward-backward check. The mesh is fitted to them (data + membrane + bending on the
+         *           motion, Gauss-Seidel with Huber weights). This handles large frame-to-frame motion.
+         *
+         *  REGISTER Dense model-to-frame registration ("analysis by synthesis"): the REFERENCE itself is
+         *           compared with the frame through the mesh, every frame, so errors cannot pile up.
+         *           Images become 3 feature channels: brightness, and red-green / yellow-blue chromaticity
+         *           (colour divided by brightness, nearly unchanged in the shadow of a fold; it also
+         *           separates colours of equal grey value). Template samples = reference pixels with a strong
+         *           gradient (band edges, emblem, creases) on a 4-level pyramid. Gauss-Newton on the vertices:
+         *              Σ_samples ρ(|F(W(x;V)) − T(x)|)        photometric, robust Huber, brightness gain/offset
+         *            + Σ_outline (n·(W(x;V) − edge))²         page outline on the frame edge found along its normal
+         *            + β Σ_triples |V_a − 2V_b + V_c|²         bending of V itself (zero for any affine grid map)
+         *            + λ Σ_edges |e_a − e_b|² + ε Σ |e|²     membrane + tie on e = V − prediction
+         *           Coarse-to-fine (1/8 → full resolution) with stronger bending on coarse levels; the normal
+         *           equations (2·NV unknowns) are solved by Cholesky. The outline term matters: inside plain
+         *           bands nothing stops the mesh from sliding, the page edge against the background does.
+         *
+         *  QUALITY  Share of template samples that agree (residual < Q_TAU). Below Q_LOST the page is lost;
+         *           recovery first registers again from the last good mesh (a flag folds and comes back),
+         *           then from an ORB homography. A result with many flipped triangles is rejected.
+         *
+         *  RENDER   Wireframe, and an overlay (or the reference itself) warped per triangle with
+         *           getAffineTransform + warpAffine (inside the triangle's bounding box, masked).
+         *
+         *  SAMPLES  Real video: a waving flag filmed with a static camera; the reference is a rectified frame.
+         *           Synthetic: a real photo (butterfly.jpg from the OpenCV samples) is bent over time with a
+         *           known non-linear warp (cylindrical bend + waves + rigid motion) via cv.remap, shaded along
+         *           the bend and composited onto a street photo (leuvenA.jpg). Because the warp is known, the
+         *           true mesh is known and the page reports the vertex error in pixels.
+         * --------------------------------------------------------------------------------------------- */
+        const $ = id => document.getElementById(id);
+        const view = $('view'), overlay = $('overlay'), video = $('video');
+        const vctx = view.getContext('2d', { willReadFrequently: true }), octx = overlay.getContext('2d');
+        const FW = 640, FH = 480;
+        const GX = 12, GY = 8, NV = GX * GY;          // mesh vertices
+        let LAMBDA = 0.2;                              // membrane weight (first-order smoothness, per edge)
+        let EPS = 0.05;                                // pull towards the frame-to-frame homography motion
+        let MU = 2.0;                                  // bending weight (second-order smoothness, per triple)
+        let MAX_POINTS = 700, NEW_POINTS = 120, LOST_POINTS = 12, MIN_INLIERS = 12;
+        const FB_MAX = 1.0, OUTLIER_PX = 3.0;
+
+        let ref = null;            // reference: {rgba, gray, kps, desc, w, h, verts, texture}
+        let orb, matcher;
+        let frame, gray, prevGray; // per-frame Mats
+        let V = null, Vp = null;   // current / previous vertex positions (Float64Array 2*NV)
+        let pts = [];              // tracked points {x, y, tri, b:[3]}
+        let tracking = false, frameNo = 0, lastFrameNo = -1;
+        const tris = [], nbrs = [];
+        let mode = 'idle', running = false, sampleT = 0, stream = null, lastVideoTime = -1;
+        let stats;
+
+        // ---------- mesh topology ----------
+        for (let j = 0; j < GY - 1; j++) for (let i = 0; i < GX - 1; i++) {
+            const a = j * GX + i, b = a + 1, c = a + GX + 1, d = a + GX;
+            tris.push([a, b, c], [a, c, d]);
+        }
+        for (let k = 0; k < NV; k++) {
+            const i = k % GX, j = (k / GX) | 0, n = [];
+            if (i > 0) n.push(k - 1); if (i < GX - 1) n.push(k + 1);
+            if (j > 0) n.push(k - GX); if (j < GY - 1) n.push(k + GX);
+            nbrs.push(n);
+        }
+        // three vertices in a row (horizontal or vertical) for the bending term |d_a - 2 d_b + d_c|²
+        const triples = [];
+        for (let j = 0; j < GY; j++) for (let i = 0; i < GX; i++) {
+            const k = j * GX + i;
+            if (i + 2 < GX) triples.push([k, k + 1, k + 2]);
+            if (j + 2 < GY) triples.push([k, k + GX, k + 2 * GX]);
+        }
+        // for each vertex: what each triple it belongs to "wants" (role 0 = end a, 1 = middle, 2 = end c)
+        const tripleOf = Array.from({ length: NV }, () => []);
+        triples.forEach(t => t.forEach((k, r) => tripleOf[k].push(t, r)));
+        // boundary vertex loop (for the detection mask)
+        const boundary = [];
+        for (let i = 0; i < GX; i++) boundary.push(i);
+        for (let j = 1; j < GY; j++) boundary.push(j * GX + GX - 1);
+        for (let i = GX - 2; i >= 0; i--) boundary.push((GY - 1) * GX + i);
+        for (let j = GY - 2; j > 0; j--) boundary.push(j * GX);
+
+        // ---------- geometry helpers ----------
+        function bary(px, py, ax, ay, bx, by, cx, cy) {
+            const d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+            if (Math.abs(d) < 1e-9) return null;
+            const l0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / d;
+            const l1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / d;
+            return [l0, l1, 1 - l0 - l1];
+        }
+        // which triangle of mesh M contains (x,y)? returns {tri, b} or null
+        function locate(M, x, y) {
+            for (let t = 0; t < tris.length; t++) {
+                const [a, b, c] = tris[t];
+                const l = bary(x, y, M[2 * a], M[2 * a + 1], M[2 * b], M[2 * b + 1], M[2 * c], M[2 * c + 1]);
+                if (l && l[0] >= -1e-6 && l[1] >= -1e-6 && l[2] >= -1e-6) return { tri: t, b: l };
+            }
+            return null;
+        }
+        function predict(M, p) {
+            const [a, b, c] = tris[p.tri];
+            return [p.b[0] * M[2 * a] + p.b[1] * M[2 * b] + p.b[2] * M[2 * c],
+                    p.b[0] * M[2 * a + 1] + p.b[1] * M[2 * b + 1] + p.b[2] * M[2 * c + 1]];
+        }
+
+        // ---------- reference image ----------
+        function setReference(img) {
+            if (ref) { ['rgba', 'gray', 'kps', 'desc', 'tex'].forEach(k => ref[k].delete()); }
+            const c = document.createElement('canvas');
+            const s = Math.min(1, 480 / Math.max(img.width, img.height));
+            c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+            c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+            const rgba = cv.imread(c), g = new cv.Mat();
+            cv.cvtColor(rgba, g, cv.COLOR_RGBA2GRAY);
+            const kps = new cv.KeyPointVector(), desc = new cv.Mat(), none = new cv.Mat();
+            orb.detectAndCompute(g, none, kps, desc); none.delete();
+            const verts = new Float64Array(2 * NV);
+            for (let k = 0; k < NV; k++) {
+                verts[2 * k] = (k % GX) / (GX - 1) * (c.width - 1);
+                verts[2 * k + 1] = ((k / GX) | 0) / (GY - 1) * (c.height - 1);
+            }
+            const old = ref && ref.model;
+            ref = { rgba, gray: g, kps, desc, w: c.width, h: c.height, verts, tex: makeTexture(c.width, c.height), model: old };
+            buildModel();
+            cv.imshow('targetPreview', rgba);
+            tracking = false;
+        }
+
+        // overlay image that is "printed" onto the bending page (drawn on a canvas, RGBA)
+        function makeTexture(w, h) {
+            const c = document.createElement('canvas'); c.width = w; c.height = h;
+            const g = c.getContext('2d');
+            const n = 8;
+            for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+                g.fillStyle = (i + j) % 2 ? 'rgba(66,133,244,0.85)' : 'rgba(255,255,255,0.85)';
+                g.fillRect(i * w / n, j * h / n, w / n + 1, h / n + 1);
+            }
+            g.fillStyle = 'rgba(234,67,53,0.95)';
+            g.beginPath(); g.arc(w / 2, h / 2, h * 0.28, 0, 2 * Math.PI); g.fill();
+            g.fillStyle = '#fff'; g.font = `bold ${Math.round(h * 0.12)}px sans-serif`; g.textAlign = 'center';
+            g.fillText('OpenCV.js', w / 2, h / 2 + h * 0.04);
+            g.strokeStyle = '#202124'; g.lineWidth = 6; g.strokeRect(3, 3, w - 6, h - 6);
+            return cv.imread(c);
+        }
+
+        // ---------- INIT: ORB + homography ----------
+        // returns the reference grid mapped through a RANSAC homography (a flat-page guess for the mesh), or null
+        function detectHomography() {
+            const kps = new cv.KeyPointVector(), desc = new cv.Mat(), none = new cv.Mat();
+            orb.detectAndCompute(gray, none, kps, desc); none.delete();
+            const src = [], dst = [];
+            if (desc.rows > 0 && ref.desc.rows > 0) {
+                const mv = new cv.DMatchVectorVector();
+                matcher.knnMatch(ref.desc, desc, mv, 2);
+                for (let i = 0; i < mv.size(); i++) {
+                    const pair = mv.get(i);
+                    if (pair.size() === 2) {
+                        const m0 = pair.get(0), m1 = pair.get(1);
+                        if (m0.distance < 0.75 * m1.distance) {
+                            const a = ref.kps.get(m0.queryIdx).pt, b = kps.get(m0.trainIdx).pt;
+                            src.push(a.x, a.y); dst.push(b.x, b.y);
+                        }
+                    }
+                    pair.delete();
+                }
+                mv.delete();
+            }
+            kps.delete(); desc.delete();
+            if (src.length / 2 < MIN_INLIERS) return null;
+            const sM = cv.matFromArray(src.length / 2, 1, cv.CV_32FC2, src), dM = cv.matFromArray(dst.length / 2, 1, cv.CV_32FC2, dst);
+            const mask = new cv.Mat(), H = cv.findHomography(sM, dM, cv.RANSAC, 4, mask);
+            let inl = 0; for (let i = 0; i < mask.rows; i++) inl += mask.data[i];
+            let out = null;
+            if (!H.empty() && inl >= MIN_INLIERS && plausible(H.data64F)) {
+                const h = H.data64F;
+                out = new Float64Array(2 * NV);
+                for (let k = 0; k < NV; k++) {
+                    const x = ref.verts[2 * k], y = ref.verts[2 * k + 1], w = h[6] * x + h[7] * y + h[8];
+                    out[2 * k] = (h[0] * x + h[1] * y + h[2]) / w; out[2 * k + 1] = (h[3] * x + h[4] * y + h[5]) / w;
+                }
+            }
+            [sM, dM, mask, H].forEach(m => m.delete());
+            return out;
+        }
+
+        // Reject degenerate homographies (a RANSAC fit to a few clustered or wrong matches): the mapped page
+        // outline must be a convex quadrilateral covering 3..100 % of the frame, with no side shorter than 30 px.
+        function plausible(h) {
+            const q = [[0, 0], [ref.w, 0], [ref.w, ref.h], [0, ref.h]].map(([x, y]) => {
+                const w = h[6] * x + h[7] * y + h[8];
+                return [(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w, w];
+            });
+            if (q.some(p => p[2] <= 0)) return false;                       // page would be behind the camera
+            let sign = 0, area = 0;
+            for (let i = 0; i < 4; i++) {
+                const [ax, ay] = q[i], [bx, by] = q[(i + 1) % 4], [cx, cy] = q[(i + 2) % 4];
+                const cr = (bx - ax) * (cy - by) - (by - ay) * (cx - bx);
+                if (sign === 0) sign = Math.sign(cr); else if (Math.sign(cr) !== sign) return false;   // not convex
+                if (Math.hypot(bx - ax, by - ay) < 30) return false;
+                area += ax * by - bx * ay;
+            }
+            area = Math.abs(area) / 2 / (FW * FH);
+            return area > 0.03 && area < 1.0;
+        }
+
+        // ---------- colour consistency: does the frame at (x,y) look like the reference at the same mesh spot? ----------
+        // Rejects points on the background (sky, trees, desk) that fall inside a mesh which has drifted past the
+        // page edge; without it such points would pull the mesh further off. Mean |RGB difference| < COLOUR_TOL.
+        let COLOUR_TOL = 90;
+        function colourOk(x, y, p) {
+            const [a, b, c] = tris[p.tri];
+            const rx = Math.round(p.b[0] * ref.verts[2 * a] + p.b[1] * ref.verts[2 * b] + p.b[2] * ref.verts[2 * c]);
+            const ry = Math.round(p.b[0] * ref.verts[2 * a + 1] + p.b[1] * ref.verts[2 * b + 1] + p.b[2] * ref.verts[2 * c + 1]);
+            const xi = Math.round(x), yi = Math.round(y);
+            if (rx < 0 || ry < 0 || rx >= ref.w || ry >= ref.h || xi < 0 || yi < 0 || xi >= FW || yi >= FH) return false;
+            const r = ref.rgba.data, f = frame.data, i = 4 * (ry * ref.w + rx), j = 4 * (yi * FW + xi);
+            return (Math.abs(r[i] - f[j]) + Math.abs(r[i + 1] - f[j + 1]) + Math.abs(r[i + 2] - f[j + 2])) / 3 < COLOUR_TOL;
+        }
+
+        // ---------- add Shi-Tomasi points inside the mesh, where there are none yet ----------
+        function replenish() {
+            const want = NEW_POINTS;
+            const mask = cv.Mat.zeros(gray.rows, gray.cols, cv.CV_8UC1);
+            const poly = cv.matFromArray(boundary.length, 1, cv.CV_32SC2, boundary.flatMap(k => [Math.round(V[2 * k]), Math.round(V[2 * k + 1])]));
+            const pv = new cv.MatVector(); pv.push_back(poly);
+            cv.fillPoly(mask, pv, new cv.Scalar(255)); pv.delete(); poly.delete();
+            const ker = cv.Mat.ones(5, 5, cv.CV_8U); cv.erode(mask, mask, ker); ker.delete();             // stay away from the page border
+            for (const p of pts) cv.circle(mask, new cv.Point(p.x, p.y), 10, new cv.Scalar(0), -1);   // keep points spread out
+            const corners = new cv.Mat();
+            cv.goodFeaturesToTrack(gray, corners, want, 0.005, 10, mask, 5);
+            for (let i = 0; i < corners.rows; i++) {
+                const x = corners.data32F[2 * i], y = corners.data32F[2 * i + 1];
+                const loc = locate(V, x, y);
+                if (loc && colourOk(x, y, loc)) pts.push({ x, y, tri: loc.tri, b: loc.b });
+            }
+            corners.delete(); mask.delete();
+            limitPoints();
+        }
+
+        // keep at most MAX_POINTS points (the oldest go first)
+        function limitPoints() { if (pts.length > MAX_POINTS) pts = pts.slice(pts.length - MAX_POINTS); }
+
+        // ---------- TRACK: LK with forward-backward check ----------
+        let lkWin = null, lkCrit = null;
+        function trackPoints() {
+            const n = pts.length;
+            const p0 = cv.matFromArray(n, 1, cv.CV_32FC2, pts.flatMap(p => [p.x, p.y]));
+            const p1 = new cv.Mat(), pb = new cv.Mat(), st = new cv.Mat(), st2 = new cv.Mat(), err = new cv.Mat();
+            cv.calcOpticalFlowPyrLK(prevGray, gray, p0, p1, st, err, lkWin, 3, lkCrit);
+            cv.calcOpticalFlowPyrLK(gray, prevGray, p1, pb, st2, err, lkWin, 3, lkCrit);
+            const out = [];
+            for (let i = 0; i < n; i++) {
+                if (!st.data[i] || !st2.data[i]) continue;
+                const fb = Math.hypot(pb.data32F[2 * i] - pts[i].x, pb.data32F[2 * i + 1] - pts[i].y);
+                if (fb > FB_MAX) continue;
+                pts[i].px = pts[i].x; pts[i].py = pts[i].y;          // remember the previous position
+                pts[i].x = p1.data32F[2 * i]; pts[i].y = p1.data32F[2 * i + 1];
+                out.push(pts[i]);
+            }
+            [p0, p1, pb, st, st2, err].forEach(m => m.delete());
+            pts = out;
+        }
+
+        // ---------- FIT: data term + membrane smoothness, Gauss-Seidel with Huber weights ----------
+        function fitMesh() {
+            // Motion prior: the previous mesh Vh. The regularisers below act on the motion e = V - Vh, so
+            // vertices without points move like their neighbours. (A homography fitted to the point motion
+            // was tried here: it extrapolates badly at the page border when the points sit on one patch.)
+            const Vh = Vp;
+            V.set(Vh);
+            // per-vertex list of (point, corner)
+            const per = Array.from({ length: NV }, () => []);
+            pts.forEach((p, i) => tris[p.tri].forEach((k, c) => per[k].push(i, c)));
+            const rx = new Float64Array(pts.length), ry = new Float64Array(pts.length), w = new Float64Array(pts.length);
+            for (let outer = 0; outer < 4; outer++) {
+                // residuals and robust weights
+                pts.forEach((p, i) => {
+                    const [x, y] = predict(V, p); rx[i] = p.x - x; ry[i] = p.y - y;
+                    const r = Math.hypot(rx[i], ry[i]);
+                    w[i] = r < 1.5 ? 1 : 1.5 / r;
+                });
+                for (let sweep = 0; sweep < 8; sweep++) {
+                    for (let k = 0; k < NV; k++) {
+                        let nx = 0, ny = 0, den = 0;
+                        const L = per[k];
+                        for (let q = 0; q < L.length; q += 2) {
+                            const i = L[q], b = pts[i].b[L[q + 1]], wb = w[i] * b;
+                            nx += wb * (rx[i] + b * V[2 * k]); ny += wb * (ry[i] + b * V[2 * k + 1]); den += wb * b;
+                        }
+                        for (const n of nbrs[k]) {          // neighbour wants: same displacement as itself
+                            nx += LAMBDA * (Vh[2 * k] + V[2 * n] - Vh[2 * n]);
+                            ny += LAMBDA * (Vh[2 * k + 1] + V[2 * n + 1] - Vh[2 * n + 1]);
+                            den += LAMBDA;
+                        }
+                        // bending term: the displacement should vary linearly along grid lines. This lets
+                        // the unobserved border vertices extrapolate the curvature of the interior.
+                        const T = tripleOf[k];
+                        for (let q = 0; q < T.length; q += 2) {
+                            const [a, b, c] = T[q], r = T[q + 1];
+                            const dX = n => V[2 * n] - Vh[2 * n], dY = n => V[2 * n + 1] - Vh[2 * n + 1];
+                            let tx, ty, wt;
+                            if (r === 1) { tx = (dX(a) + dX(c)) / 2; ty = (dY(a) + dY(c)) / 2; wt = 4; }
+                            else { const o = r === 0 ? c : a; tx = 2 * dX(b) - dX(o); ty = 2 * dY(b) - dY(o); wt = 1; }
+                            nx += MU * wt * (Vh[2 * k] + tx); ny += MU * wt * (Vh[2 * k + 1] + ty); den += MU * wt;
+                        }
+                        // weak pull towards the homography prediction keeps sparse corners stable
+                        nx += EPS * Vh[2 * k]; ny += EPS * Vh[2 * k + 1]; den += EPS;
+                        const ox = V[2 * k], oy = V[2 * k + 1];
+                        V[2 * k] = nx / den; V[2 * k + 1] = ny / den;
+                        const ddx = V[2 * k] - ox, ddy = V[2 * k + 1] - oy;
+                        for (let q = 0; q < L.length; q += 2) {   // keep residuals current (Gauss-Seidel)
+                            const i = L[q], b = pts[i].b[L[q + 1]];
+                            rx[i] -= b * ddx; ry[i] -= b * ddy;
+                        }
+                    }
+                }
+            }
+            // drop points that disagree with the fitted mesh
+            pts = pts.filter((p, i) => Math.hypot(rx[i], ry[i]) < OUTLIER_PX);
+        }
+
+        // =============== REGISTER: dense model-to-frame alignment ("analysis by synthesis") ===============
+        // Every frame the REFERENCE image is compared with the frame through the mesh, so errors cannot pile up.
+        // Feature channels (per pixel): brightness, and two chromaticity channels (red-green, yellow-blue divided
+        // by brightness). Chromaticity hardly changes when a fold shades the cloth, and it separates colours whose
+        // grey values are equal. The channel weights are baked into the images.
+        let CH_W = [0.5, 1.0, 0.7];
+        function features(rgba, w, h, out) {
+            for (let i = 0, n = w * h; i < n; i++) {
+                const r = rgba[4 * i], g = rgba[4 * i + 1], b = rgba[4 * i + 2], y = (r + g + b) / 3, s = 100 / (y + 25);
+                out[3 * i] = CH_W[0] * y; out[3 * i + 1] = CH_W[1] * (r - g) * s; out[3 * i + 2] = CH_W[2] * ((r + g) / 2 - b) * s;
+            }
+        }
+        const NLEV = 4;                                  // pyramid levels 0 (full), 1 (1/2), 2 (1/4), 3 (1/8)
+        let LEVELS = [3, 2, 1, 0], ITERS = [4, 3, 2, 1]; // coarse-to-fine schedule (Gauss-Newton iterations per level)
+        let STIFF = [1, 3, 10, 30];                      // bending multiplier per level: nearly affine when coarse
+        let CUT_LEVEL = 1;                               // samples far off (> 4 sigma) are ignored only on fine levels
+        let DATA_W = 1, BEND = 0.02, MEMB = 0.05, TIE = 0.01, MAX_SAMPLES = 2000, Q_TAU = 20;
+        let Q_LOST = 0.3, Q_ACCEPT = 0.45;              // registration quality thresholds (share of agreeing samples)
+        let FP = [], FGX = [], FGY = [], ftmp;           // frame feature pyramid and its gradients (CV_32FC3)
+
+        // feature pyramid + Sobel gradients of an RGBA image (reference or frame)
+        function pyramid(rgba, F, GXs, GYs) {
+            features(rgba.data, rgba.cols, rgba.rows, ftmp.data32F);
+            cv.GaussianBlur(ftmp, F[0], new cv.Size(5, 5), 1.0);
+            for (let l = 1; l < NLEV; l++) cv.pyrDown(F[l - 1], F[l]);
+            for (let l = 0; l < NLEV; l++) {
+                cv.Sobel(F[l], GXs[l], cv.CV_32F, 1, 0, 3, 0.125);
+                cv.Sobel(F[l], GYs[l], cv.CV_32F, 0, 1, 3, 0.125);
+            }
+        }
+
+        // Template samples: on every pyramid level, reference pixels with a strong gradient (edges between bands,
+        // emblem, creases). Each sample keeps its triangle and barycentric weights in the REFERENCE grid (fixed),
+        // and its feature values T. Plain areas carry no information about motion and are skipped.
+        function buildModel() {
+            if (ref.model) ref.model.levels.forEach(L => L.mats.forEach(m => m.delete()));
+            ftmp && ftmp.delete(); ftmp = new cv.Mat(ref.h, ref.w, cv.CV_32FC3);
+            const F = [], GXs = [], GYs = [];
+            for (let l = 0; l < NLEV; l++) { F.push(new cv.Mat()); GXs.push(new cv.Mat()); GYs.push(new cv.Mat()); }
+            pyramid(ref.rgba, F, GXs, GYs);
+            const cw = (ref.w - 1) / (GX - 1), ch = (ref.h - 1) / (GY - 1), levels = [];
+            for (let l = 0; l < NLEV; l++) {
+                const w = F[l].cols, h = F[l].rows, T = F[l].data32F, gx = GXs[l].data32F, gy = GYs[l].data32F, s = 1 << l;
+                const step = l === 0 ? 2 : 1, cand = [];
+                for (let j = 1; j < h - 1; j += step) for (let i = 1; i < w - 1; i += step) {
+                    const X = i * s, Y = j * s;
+                    if (X > ref.w - 2 || Y > ref.h - 2) continue;
+                    const o = 3 * (j * w + i);
+                    let m = 0; for (let c = 0; c < 3; c++) m += gx[o + c] ** 2 + gy[o + c] ** 2;
+                    cand.push([m * s * s, X, Y, o]);           // gradient per reference pixel
+                }
+                // keep the strongest half (but not flat noise), then thin out evenly to MAX_SAMPLES
+                const ms = cand.map(c => c[0]).sort((a, b) => a - b), thr = Math.max(4, ms[ms.length >> 1]);
+                let keep = cand.filter(c => c[0] > thr);
+                if (keep.length > MAX_SAMPLES) { const r = keep.length / MAX_SAMPLES; keep = Array.from({ length: MAX_SAMPLES }, (_, k) => keep[Math.floor(k * r)]); }
+                const n = keep.length, vid = new Int32Array(3 * n), bw = new Float32Array(3 * n), tv = new Float32Array(3 * n);
+                keep.forEach(([, X, Y, o], k) => {
+                    gridBary(X, Y, vid, bw, 3 * k);
+                    for (let c = 0; c < 3; c++) tv[3 * k + c] = T[o + c];
+                });
+                levels.push({ n, vid, bw, tv, mats: [F[l], GXs[l], GYs[l]] });
+            }
+            // Contour samples every ~10 px along the page outline (1 px inside), with the outward normal and the
+            // mean feature value just inside the outline (what the page looks like there).
+            const cs = [], T0 = F[0].data32F, W0 = F[0].cols;
+            const side = (x0, y0, x1, y1, nx, ny) => {
+                const len = Math.hypot(x1 - x0, y1 - y0), m = Math.floor(len / 10);
+                for (let k = 1; k < m; k++) {
+                    const x = x0 + (x1 - x0) * k / m, y = y0 + (y1 - y0) * k / m, tin = [0, 0, 0];
+                    for (let d = 3; d <= 9; d += 2) {
+                        const o = 3 * (Math.round(y - ny * d) * W0 + Math.round(x - nx * d));
+                        for (let c = 0; c < 3; c++) tin[c] += T0[o + c] / 4;
+                    }
+                    cs.push({ x, y, nx, ny, tin });
+                }
+            };
+            side(1, 1, ref.w - 2, 1, 0, -1); side(ref.w - 2, 1, ref.w - 2, ref.h - 2, 1, 0);
+            side(ref.w - 2, ref.h - 2, 1, ref.h - 2, 0, 1); side(1, ref.h - 2, 1, 1, -1, 0);
+            const nc = cs.length, cvid = new Int32Array(6 * nc), cbw = new Float32Array(6 * nc), ctin = new Float32Array(3 * nc);
+            cs.forEach((c, k) => {
+                gridBary(c.x, c.y, cvid, cbw, 6 * k);                              // on the outline
+                gridBary(c.x - 6 * c.nx, c.y - 6 * c.ny, cvid, cbw, 6 * k + 3);    // 6 px inside (gives the normal)
+                ctin.set(c.tin, 3 * k);
+            });
+            ref.model = { levels, contour: { n: nc, vid: cvid, bw: cbw, tin: ctin } };
+            ftmp.delete(); ftmp = new cv.Mat(FH, FW, cv.CV_32FC3);
+        }
+
+        // triangle + barycentric weights of reference point (X,Y) in the regular reference grid
+        function gridBary(X, Y, vid, bw, o) {
+            const u = X / ((ref.w - 1) / (GX - 1)), v = Y / ((ref.h - 1) / (GY - 1));
+            const ci = Math.max(0, Math.min(GX - 2, Math.floor(u))), cj = Math.max(0, Math.min(GY - 2, Math.floor(v)));
+            const fu = u - ci, fv = v - cj, a = cj * GX + ci;
+            if (fu >= fv) { vid.set([a, a + 1, a + GX + 1], o); bw.set([1 - fu, fu - fv, fv], o); }
+            else { vid.set([a, a + GX + 1, a + GX], o); bw.set([1 - fv, fu, fv - fu], o); }
+        }
+
+        // constant regulariser matrix (per coordinate, NV x NV): bending of V itself (second differences along
+        // grid lines: zero for any affine map of the grid), membrane + tie on the deviation from the prediction
+        const QB = new Float64Array(NV * NV), QT = new Float64Array(NV * NV);
+        function buildReg() {
+            QB.fill(0); QT.fill(0);
+            for (const t of triples) { const c = [1, -2, 1]; for (let p = 0; p < 3; p++) for (let q = 0; q < 3; q++) QB[t[p] * NV + t[q]] += BEND * c[p] * c[q]; }
+            for (let k = 0; k < NV; k++) {
+                QT[k * NV + k] += TIE;
+                for (const n of nbrs[k]) { QT[k * NV + k] += MEMB; QT[k * NV + n] -= MEMB; }
+            }
+        }
+
+        // in-place Cholesky solve of the symmetric positive definite system A x = b (A: n x n, row-major)
+        function cholSolve(A, b, n) {
+            for (let j = 0; j < n; j++) {
+                let d = A[j * n + j];
+                for (let k = 0; k < j; k++) d -= A[j * n + k] ** 2;
+                d = Math.sqrt(Math.max(d, 1e-12)); A[j * n + j] = d;
+                for (let i = j + 1; i < n; i++) {
+                    let s = A[i * n + j];
+                    for (let k = 0; k < j; k++) s -= A[i * n + k] * A[j * n + k];
+                    A[i * n + j] = s / d;
+                }
+            }
+            for (let i = 0; i < n; i++) { let s = b[i]; for (let k = 0; k < i; k++) s -= A[i * n + k] * b[k]; b[i] = s / A[i * n + i]; }
+            for (let i = n - 1; i >= 0; i--) { let s = b[i]; for (let k = i + 1; k < n; k++) s -= A[k * n + i] * b[k]; b[i] = s / A[i * n + i]; }
+            return b;
+        }
+
+        // Search along the outline normal (level coordinates) for the place where the frame stops looking like
+        // the page: score(t) = |f(t+2) - Tin| - |f(t-2) - Tin| (outside differs, inside matches). Returns the
+        // offset t of the best edge, or null if there is no clear one.
+        let CONTOUR_W = 0.5, SEARCH_PX = 24, EDGE_MIN = 12;
+        const fbuf = new Float32Array(3);
+        function featAt(I, w, h, x, y) {
+            if (!(x >= 0 && y >= 0 && x < w - 1 && y < h - 1)) return null;
+            const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i0 = 3 * (y0 * w + x0), i1 = i0 + 3 * w;
+            for (let c = 0; c < 3; c++)
+                fbuf[c] = (1 - fy) * ((1 - fx) * I[i0 + c] + fx * I[i0 + 3 + c]) + fy * ((1 - fx) * I[i1 + c] + fx * I[i1 + 3 + c]);
+            return fbuf;
+        }
+        const dist = (f, T, o) => f ? Math.hypot(f[0] - T[o], f[1] - T[o + 1], f[2] - T[o + 2]) : 1e9;
+        const prof = new Float32Array(256);
+        function findEdge(I, w, h, x, y, nx, ny, R, T, o) {
+            for (let t = -R - 2; t <= R + 2; t++) prof[t + R + 2] = dist(featAt(I, w, h, x + t * nx, y + t * ny), T, o);
+            let best = -1e9, bt = null;
+            for (let t = -R; t <= R; t++) {
+                const din = prof[t - 2 + R + 2], dout = prof[t + 2 + R + 2];
+                if (din > 1e8 || dout > 1e8) continue;
+                const sc = dout - din - 0.02 * Math.abs(t) * EDGE_MIN;     // slight preference for small moves
+                if (sc > best) { best = sc; bt = t; }
+            }
+            return best > EDGE_MIN ? bt : null;
+        }
+        let contourSupport = 0;
+
+        const N2 = 2 * NV, HA = new Float64Array(N2 * N2), HB = new Float64Array(N2);
+        let regBuf = null;
+        // Gauss-Newton on the vertex positions V (starting from the prediction P):
+        //   E(V) = Σ_samples ρ( |I(W(x;V)) − (gain·T(x))| ) + bending(V) + membrane(V−P) + tie(V−P)
+        // where W(x;V) = Σ b_k V_k maps reference sample x into the frame. Robust (Huber) weights with a
+        // scale from the median residual turn off samples that are hidden by a fold or look different.
+        // Returns the quality: share of all fine-level samples that land in the frame and agree (residual < Q_TAU).
+        function register(P) {
+            V.set(P);
+            let quality = 0;
+            for (let li = 0; li < LEVELS.length; li++) {
+                const l = LEVELS[li], S = ref.model.levels[l], n = S.n, sc = 1 / (1 << l);
+                const I = FP[l].data32F, gxI = FGX[l].data32F, gyI = FGY[l].data32F, w = FP[l].cols, h = FP[l].rows;
+                if (!regBuf || regBuf.n < n) regBuf = { n, iv: new Float32Array(3 * n), gx: new Float32Array(3 * n), gy: new Float32Array(3 * n), ok: new Uint8Array(n), e: new Float32Array(n), wt: new Float32Array(n).fill(1) };
+                const { iv, gx, gy, ok, e, wt } = regBuf;
+                wt.fill(1, 0, n);
+                for (let it = 0; it < ITERS[li]; it++) {
+                    // 1. sample the frame features and gradients at the warped sample positions (bilinear)
+                    let nIn = 0;
+                    for (let s = 0; s < n; s++) {
+                        const a = S.vid[3 * s], b = S.vid[3 * s + 1], c = S.vid[3 * s + 2], ba = S.bw[3 * s], bb = S.bw[3 * s + 1], bc = S.bw[3 * s + 2];
+                        const x = (ba * V[2 * a] + bb * V[2 * b] + bc * V[2 * c]) * sc, y = (ba * V[2 * a + 1] + bb * V[2 * b + 1] + bc * V[2 * c + 1]) * sc;
+                        if (!(x >= 0 && y >= 0 && x < w - 1 && y < h - 1)) { ok[s] = 0; continue; }
+                        ok[s] = 1; nIn++;
+                        const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i0 = 3 * (y0 * w + x0), i1 = i0 + 3 * w;
+                        const w00 = (1 - fx) * (1 - fy), w01 = fx * (1 - fy), w10 = (1 - fx) * fy, w11 = fx * fy;
+                        for (let ch = 0; ch < 3; ch++) {
+                            const o = 3 * s + ch, p = i0 + ch, q = i1 + ch;
+                            iv[o] = w00 * I[p] + w01 * I[p + 3] + w10 * I[q] + w11 * I[q + 3];
+                            gx[o] = (w00 * gxI[p] + w01 * gxI[p + 3] + w10 * gxI[q] + w11 * gxI[q + 3]) * sc;
+                            gy[o] = (w00 * gyI[p] + w01 * gyI[p + 3] + w10 * gyI[q] + w11 * gyI[q + 3]) * sc;
+                        }
+                    }
+                    if (nIn < 20) return 0;
+                    // 2. brightness gain/offset of the grey channel (lighting change), weighted least squares
+                    let s0 = 0, st = 0, si = 0, stt = 0, sti = 0;
+                    for (let s = 0; s < n; s++) if (ok[s]) { const t = S.tv[3 * s], v = iv[3 * s], q = wt[s]; s0 += q; st += q * t; si += q * v; stt += q * t * t; sti += q * t * v; }
+                    let gain = (s0 * sti - st * si) / Math.max(1e-6, s0 * stt - st * st);
+                    gain = Math.min(1.6, Math.max(0.6, gain || 1));
+                    const off = (si - gain * st) / Math.max(1e-6, s0);
+                    // 3. residuals and robust weights (Huber, scale from the median residual)
+                    const es = [];
+                    for (let s = 0; s < n; s++) if (ok[s]) {
+                        const r0 = iv[3 * s] - (gain * S.tv[3 * s] + off), r1 = iv[3 * s + 1] - S.tv[3 * s + 1], r2 = iv[3 * s + 2] - S.tv[3 * s + 2];
+                        iv[3 * s] = r0; iv[3 * s + 1] = r1; iv[3 * s + 2] = r2;          // iv now holds the residuals
+                        e[s] = Math.sqrt(r0 * r0 + r1 * r1 + r2 * r2); es.push(e[s]);
+                    }
+                    es.sort((a, b) => a - b);
+                    const sigma = Math.max(4, 1.4826 * es[es.length >> 1]), k = 1.5 * sigma;
+                    // 4. normal equations: J^T W J and J^T W r (each sample touches 3 vertices = 6 unknowns)
+                    HA.fill(0); HB.fill(0);
+                    for (let s = 0; s < n; s++) {
+                        if (!ok[s]) continue;
+                        const q = wt[s] = e[s] < k ? 1 : (l <= CUT_LEVEL && e[s] > 4 * sigma) ? 0 : k / e[s];
+                        if (!q) continue;
+                        let m00 = 0, m01 = 0, m11 = 0, v0 = 0, v1 = 0;
+                        for (let ch = 0; ch < 3; ch++) {
+                            const o = 3 * s + ch, a = gx[o], b = gy[o], r = iv[o];
+                            m00 += a * a; m01 += a * b; m11 += b * b; v0 += r * a; v1 += r * b;
+                        }
+                        for (let p = 0; p < 3; p++) {
+                            const kp = S.vid[3 * s + p], bp = q * S.bw[3 * s + p];
+                            HB[2 * kp] += bp * v0; HB[2 * kp + 1] += bp * v1;
+                            for (let r = 0; r < 3; r++) {
+                                const kq = S.vid[3 * s + r], f = bp * S.bw[3 * s + r], row = 2 * kp * N2 + 2 * kq;
+                                HA[row] += f * m00; HA[row + 1] += f * m01; HA[row + N2] += f * m01; HA[row + N2 + 1] += f * m11;
+                            }
+                        }
+                    }
+                    // normalise the data term (mean diagonal = DATA_W) so the regulariser weights do not depend
+                    // on how much texture the page has or on the number of samples
+                    let tr = 0; for (let i = 0; i < N2; i++) tr += HA[i * N2 + i];
+                    const alpha = DATA_W * N2 / Math.max(tr, 1e-9);
+                    for (let i = 0; i < N2 * N2; i++) HA[i] *= alpha;
+                    for (let i = 0; i < N2; i++) HB[i] = -alpha * HB[i];
+                    // 4b. contour term: the page outline must sit on an edge of the frame (see findEdge)
+                    if (CONTOUR_W > 0) {
+                        const C = ref.model.contour, wc = CONTOUR_W * N2 / C.n;
+                        let support = 0;
+                        for (let s = 0; s < C.n; s++) {
+                            const v = C.vid, b = C.bw, o = 6 * s, o2 = o + 3;
+                            const px = b[o] * V[2 * v[o]] + b[o + 1] * V[2 * v[o + 1]] + b[o + 2] * V[2 * v[o + 2]];
+                            const py = b[o] * V[2 * v[o] + 1] + b[o + 1] * V[2 * v[o + 1] + 1] + b[o + 2] * V[2 * v[o + 2] + 1];
+                            const qx = b[o2] * V[2 * v[o2]] + b[o2 + 1] * V[2 * v[o2 + 1]] + b[o2 + 2] * V[2 * v[o2 + 2]];
+                            const qy = b[o2] * V[2 * v[o2] + 1] + b[o2 + 1] * V[2 * v[o2 + 1] + 1] + b[o2 + 2] * V[2 * v[o2 + 2] + 1];
+                            let nx = px - qx, ny = py - qy; const nl = Math.hypot(nx, ny);
+                            if (nl < 1e-3) continue;
+                            nx /= nl; ny /= nl;
+                            const t = findEdge(I, w, h, px * sc, py * sc, nx, ny, Math.max(3, Math.round(SEARCH_PX * sc)), C.tin, 3 * s);
+                            if (t === null) continue;
+                            const r = -t / sc;                                       // signed distance in frame px
+                            if (Math.abs(r) <= 3) support++;
+                            for (let p = 0; p < 3; p++) {
+                                const kp = v[o + p], bp = wc * b[o + p];
+                                HB[2 * kp] -= bp * r * nx; HB[2 * kp + 1] -= bp * r * ny;
+                                for (let q = 0; q < 3; q++) {
+                                    const kq = v[o + q], f = bp * b[o + q], row = 2 * kp * N2 + 2 * kq;
+                                    HA[row] += f * nx * nx; HA[row + 1] += f * nx * ny; HA[row + N2] += f * nx * ny; HA[row + N2 + 1] += f * ny * ny;
+                                }
+                            }
+                        }
+                        contourSupport = support / C.n;
+                    }
+                    // 5. add the regularisers (same matrix for x and y) and their gradients
+                    for (let a = 0; a < NV; a++) for (let b = 0; b < NV; b++) {
+                        const qb = STIFF[l] * QB[a * NV + b], qt = QT[a * NV + b];
+                        if (!qb && !qt) continue;
+                        for (let d = 0; d < 2; d++) {
+                            HA[(2 * a + d) * N2 + 2 * b + d] += qb + qt;
+                            HB[2 * a + d] -= qb * V[2 * b + d] + qt * (V[2 * b + d] - P[2 * b + d]);
+                        }
+                    }
+                    for (let i = 0; i < N2; i++) HA[i * N2 + i] += 1e-3;      // tiny damping
+                    // 6. solve and update, with the step limited to a few pixels of this pyramid level
+                    const d = cholSolve(HA, HB, N2), lim = 3 / sc;
+                    for (let i = 0; i < N2; i++) V[i] += Math.max(-lim, Math.min(lim, d[i]));
+                    if (l === LEVELS[LEVELS.length - 1] && it === ITERS[li] - 1) {
+                        let good = 0; for (let s = 0; s < n; s++) if (ok[s] && e[s] < Q_TAU) good++;
+                        quality = good / n;
+                    }
+                }
+            }
+            return quality;
+        }
+
+        // sanity check of a mesh: a fold may squash or even flip a few triangles (a 2D mesh cannot show the hidden
+        // part), but if many flip, or the page area collapses, the registration has gone wrong
+        function meshOk(M) {
+            let sA = 0, flipped = 0;
+            for (const [a, b, c] of tris) {
+                const A = (M[2 * b] - M[2 * a]) * (M[2 * c + 1] - M[2 * a + 1]) - (M[2 * c] - M[2 * a]) * (M[2 * b + 1] - M[2 * a + 1]);
+                sA += A; if (A <= 0) flipped++;
+            }
+            return sA / 2 > MIN_AREA * FW * FH && flipped <= MAX_FLIP * tris.length;
+        }
+        let MIN_AREA = 0.02, MAX_FLIP = 0.1;
+
+        // ---------- prediction from the previous frame: LK points + mesh fit (frame-to-frame) ----------
+        function predictMesh() {
+            if (pts.length) trackPoints();
+            if (pts.length >= LOST_POINTS) { fitMesh(); return; }
+            V.set(Vp);                                    // too few points: start from the last mesh
+        }
+
+        // ---------- one tracking step on the current `frame` ----------
+        let lastGood = null, lastGoodFrame = -1e9, quality = 0;
+        function step() {
+            const t0 = performance.now();
+            cv.cvtColor(frame, gray, cv.COLOR_RGBA2GRAY);
+            pyramid(frame, FP, FGX, FGY);
+            let state;
+            if (tracking) {
+                predictMesh();
+                const Vpred = V.slice();
+                quality = register(Vpred);
+                if (!meshOk(V)) { V.set(Vpred); stats.rejected = (stats.rejected || 0) + 1; }   // keep the prediction
+                if (quality < Q_LOST) { tracking = false; state = 'lost'; stats.lost++; }
+                else {
+                    // points that disagree with the registered mesh are dropped; new ones take their mesh
+                    // coordinates from the registered (model-to-frame) mesh
+                    pts = pts.filter(p => { const [x, y] = predict(V, p); return Math.hypot(x - p.x, y - p.y) < OUTLIER_PX; });
+                    if (frameNo % 3 === 0 || pts.length < 2 * LOST_POINTS) replenish();
+                    state = 'tracking';
+                }
+            } else {
+                tracking = recover();
+                state = tracking ? 'detected' : 'searching';
+            }
+            if (tracking) { Vp.set(V); lastGood = V.slice(); lastGoodFrame = frameNo; }
+            gray.copyTo(prevGray);
+            frameNo++;
+            stats.ms += performance.now() - t0; stats.n++;
+            return state;
+        }
+
+        // Re-detection only when registration failed. Candidates: the last good mesh (the page is often still
+        // there, just badly folded for a moment) and an ORB + RANSAC homography. Each candidate is refined by
+        // the dense registration and accepted if enough of the reference agrees with the frame.
+        function recover() {
+            const cands = [];
+            if (lastGood && frameNo - lastGoodFrame < 90) cands.push(lastGood);
+            let best = null, bestQ = 0;
+            const tryCand = C => { V = new Float64Array(C); const q = register(C); if (q > bestQ && meshOk(V)) { bestQ = q; best = V.slice(); } };
+            cands.forEach(tryCand);
+            if (bestQ < Q_ACCEPT) { const H = detectHomography(); if (H) tryCand(H); }
+            quality = bestQ;
+            if (bestQ < Q_ACCEPT) return false;
+            V = best; Vp = V.slice(); pts = []; replenish();
+            return true;
+        }
+
+        // ---------- rendering ----------
+        function render(state, gt) {
+            const m = $('mode').value;
+            if (tracking && (m === 'both' || m === 'texture')) drawTexture(ref.tex, 0.85);
+            if (tracking && m === 'model') drawTexture(ref.rgba, 0.6);
+            cv.imshow(view, frame);
+            octx.clearRect(0, 0, FW, FH);
+            if (gt && $('chkGt').checked) {
+                octx.fillStyle = '#fff';
+                for (let k = 0; k < NV; k++) octx.fillRect(gt[2 * k] - 2, gt[2 * k + 1] - 2, 4, 4);
+            }
+            if (!tracking) return;
+            if (m === 'both' || m === 'mesh') {
+                octx.strokeStyle = '#fbbc04'; octx.lineWidth = 1.5; octx.beginPath();
+                for (let k = 0; k < NV; k++) {
+                    if (k % GX < GX - 1) { octx.moveTo(V[2 * k], V[2 * k + 1]); octx.lineTo(V[2 * k + 2], V[2 * k + 3]); }
+                    if (k + GX < NV) { octx.moveTo(V[2 * k], V[2 * k + 1]); octx.lineTo(V[2 * k + 2 * GX], V[2 * k + 2 * GX + 1]); }
+                }
+                octx.stroke();
+            }
+            if ($('chkPts').checked) for (const p of pts) {
+                octx.fillStyle = '#34a853'; octx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
+            }
+        }
+
+        // piecewise-affine texture mapping: one getAffineTransform + warpAffine per triangle
+        function drawTexture(texture, alpha) {
+            const tmp = new cv.Mat(), tmask = new cv.Mat();
+            for (const [a, b, c] of tris) {
+                const xs = [V[2 * a], V[2 * b], V[2 * c]], ys = [V[2 * a + 1], V[2 * b + 1], V[2 * c + 1]];
+                const x0 = Math.max(0, Math.floor(Math.min(...xs))), y0 = Math.max(0, Math.floor(Math.min(...ys)));
+                const x1 = Math.min(FW, Math.ceil(Math.max(...xs)) + 1), y1 = Math.min(FH, Math.ceil(Math.max(...ys)) + 1);
+                if (x1 - x0 < 1 || y1 - y0 < 1) continue;
+                const s = cv.matFromArray(3, 1, cv.CV_32FC2, [ref.verts[2 * a], ref.verts[2 * a + 1], ref.verts[2 * b], ref.verts[2 * b + 1], ref.verts[2 * c], ref.verts[2 * c + 1]]);
+                const d = cv.matFromArray(3, 1, cv.CV_32FC2, [xs[0] - x0, ys[0] - y0, xs[1] - x0, ys[1] - y0, xs[2] - x0, ys[2] - y0]);
+                const M = cv.getAffineTransform(s, d);
+                const size = new cv.Size(x1 - x0, y1 - y0);
+                cv.warpAffine(texture, tmp, M, size, cv.INTER_LINEAR, cv.BORDER_REPLICATE);
+                tmask.create(size.height, size.width, cv.CV_8UC1); tmask.setTo(new cv.Scalar(0));
+                const tri = cv.matFromArray(3, 1, cv.CV_32SC2, [0, 1, 2].map(i => [Math.round(xs[i] - x0), Math.round(ys[i] - y0)]).flat());
+                cv.fillConvexPoly(tmask, tri, new cv.Scalar(255));
+                const roi = frame.roi(new cv.Rect(x0, y0, size.width, size.height));
+                // blend the overlay so the page is still visible underneath
+                cv.addWeighted(tmp, alpha, roi, 1 - alpha, 0, tmp);
+                tmp.copyTo(roi, tmask);
+                [s, d, M, tri, roi].forEach(m => m.delete());
+            }
+            tmp.delete(); tmask.delete();
+        }
+
+        // ================= synthetic sample: a real photo bent with a KNOWN warp =================
+        // inverse warp: frame pixel (x,y) at time t -> reference pixel (u,v) (+ shading factor).
+        function warpParams(t) {
+            const TAU = 2 * Math.PI;
+            return {
+                cx: 320 + 30 * Math.sin(TAU * t / 180), cy: 245 + 18 * Math.sin(TAU * t / 140 + 1),
+                th: 0.14 * Math.sin(TAU * t / 200), s: 0.75 + 0.05 * Math.sin(TAU * t / 170),
+                k: (1.0 / 240) * Math.sin(TAU * t / 120),                     // cylinder curvature (signed)
+                A: 8 * (0.5 - 0.5 * Math.cos(TAU * t / 100)), B: 6 * (0.5 - 0.5 * Math.cos(TAU * t / 130)),
+                ph: 0.08 * t, ph2: 0.06 * t, hw: ref.w / 2, hh: ref.h / 2
+            };
+        }
+        const GAMMA = 0.25;   // parts curling towards the camera look bigger
+        function invWarp(x, y, P, out) {
+            const dx = x - P.cx, dy = y - P.cy, c = Math.cos(P.th), s = Math.sin(P.th);
+            const qx = (c * dx + s * dy) / P.s, qy = (-s * dx + c * dy) / P.s;
+            const arg = P.k * qx;
+            if (Math.abs(arg) >= 0.999) { out[0] = out[1] = -1e4; out[2] = 0; return out; }
+            const pu = Math.abs(P.k) < 1e-7 ? qx : Math.asin(arg) / P.k;    // arc length along the bent page
+            const cb = Math.sqrt(1 - arg * arg);                              // cos of the surface tilt
+            const pv = qy / (1 + GAMMA * Math.sign(P.k) * (1 - cb));
+            const wave = Math.sin(2 * Math.PI * pv / 200 + P.ph);
+            out[0] = pu + P.hw + P.A * wave;
+            out[1] = pv + P.hh + P.B * Math.sin(2 * Math.PI * pu / 260 + P.ph2);
+            // soft shading along the bend: light from the left, darker where the page turns away
+            out[2] = 0.6 + 0.42 * Math.cos(Math.asin(arg) - 0.35) + 0.03 * (P.A / 8) * Math.cos(2 * Math.PI * pv / 200 + P.ph);
+            return out;
+        }
+        // ground truth: forward warp of the reference mesh vertices, by Newton iterations on invWarp
+        function groundTruth(t) {
+            const P = warpParams(t), gt = new Float64Array(2 * NV), o = [0, 0, 0], o1 = [0, 0, 0], o2 = [0, 0, 0];
+            for (let k = 0; k < NV; k++) {
+                const u = ref.verts[2 * k], v = ref.verts[2 * k + 1];
+                // initial guess without the waves
+                const pu = u - P.hw, pv = v - P.hh;
+                const qx = Math.abs(P.k) < 1e-7 ? pu : Math.sin(P.k * pu) / P.k;
+                const qy = pv * (1 + GAMMA * Math.sign(P.k) * (1 - Math.cos(P.k * pu)));
+                const c = Math.cos(P.th), s = Math.sin(P.th);
+                let x = P.cx + P.s * (c * qx - s * qy), y = P.cy + P.s * (s * qx + c * qy);
+                for (let it = 0; it < 8; it++) {
+                    invWarp(x, y, P, o); invWarp(x + 0.5, y, P, o1); invWarp(x, y + 0.5, P, o2);
+                    const a = (o1[0] - o[0]) / 0.5, b = (o2[0] - o[0]) / 0.5, cc = (o1[1] - o[1]) / 0.5, d = (o2[1] - o[1]) / 0.5;
+                    const ex = u - o[0], ey = v - o[1], det = a * d - b * cc;
+                    x += (d * ex - b * ey) / det; y += (-cc * ex + a * ey) / det;
+                }
+                gt[2 * k] = x; gt[2 * k + 1] = y;
+            }
+            return gt;
+        }
+
+        let syn = null;   // Mats/buffers for the synthetic sequence
+        function synthFrame(t) {
+            if (!syn) {
+                syn = { mapX: new cv.Mat(FH, FW, cv.CV_32FC1), mapY: new cv.Mat(FH, FW, cv.CV_32FC1), warped: new cv.Mat(),
+                        alpha: new cv.Mat(FH, FW, cv.CV_8UC1), shadow: new cv.Mat(), shade: new Float32Array(FW * FH), seed: 1 };
+            }
+            const P = warpParams(t), o = [0, 0, 0], mx = syn.mapX.data32F, my = syn.mapY.data32F;
+            for (let y = 0, i = 0; y < FH; y++) for (let x = 0; x < FW; x++, i++) {
+                invWarp(x, y, P, o); mx[i] = o[0]; my[i] = o[1]; syn.shade[i] = o[2];
+            }
+            cv.remap(ref.rgba, syn.warped, syn.mapX, syn.mapY, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0, 0, 0, 0));
+            // soft drop shadow: blurred page alpha, shifted down-right
+            const wd = syn.warped.data, al = syn.alpha.data;
+            for (let i = 0; i < FW * FH; i++) al[i] = wd[4 * i + 3];
+            cv.GaussianBlur(syn.alpha, syn.shadow, new cv.Size(31, 31), 0);
+            const sh = syn.shadow.data, bg = background.data, out = frame.data;
+            let seed = syn.seed + t * 7919;
+            for (let y = 0, i = 0; y < FH; y++) for (let x = 0; x < FW; x++, i++) {
+                const a = wd[4 * i + 3] / 255, sx = Math.max(0, x - 7), sy = Math.max(0, y - 10);
+                const shd = 1 - 0.45 * sh[sy * FW + sx] / 255, f = syn.shade[i] * a;
+                seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+                const noise = ((seed >> 16) & 7) - 3.5;                        // mild sensor noise
+                for (let ch = 0; ch < 3; ch++)
+                    out[4 * i + ch] = bg[4 * i + ch] * shd * (1 - a) + wd[4 * i + ch] * f + noise;
+                out[4 * i + 3] = 255;
+            }
+        }
+
+        // ---------- loops ----------
+        function resetStats() { stats = { n: 0, ms: 0, lost: 0, err: [], planar: [] }; }
+        resetStats();
+        const meanOf = a => a.length ? a.reduce((s, v) => s + v, 0) / a.length : NaN;
+
+        // best a single homography could do (how non-planar the true deformation is)
+        function planarBaseline(gt) {
+            const s = cv.matFromArray(NV, 1, cv.CV_32FC2, Array.from(ref.verts)), d = cv.matFromArray(NV, 1, cv.CV_32FC2, Array.from(gt));
+            const H = cv.findHomography(s, d, 0), h = H.data64F;
+            let e = 0;
+            for (let k = 0; k < NV; k++) {
+                const x = ref.verts[2 * k], y = ref.verts[2 * k + 1], w = h[6] * x + h[7] * y + h[8];
+                e += Math.hypot((h[0] * x + h[1] * y + h[2]) / w - gt[2 * k], (h[3] * x + h[4] * y + h[5]) / w - gt[2 * k + 1]);
+            }
+            [s, d, H].forEach(m => m.delete());
+            return e / NV;
+        }
+
+        function sampleStep() {
+            synthFrame(sampleT);
+            const state = step();
+            const gt = groundTruth(sampleT);
+            let e = NaN;
+            if (tracking) {
+                e = 0; for (let k = 0; k < NV; k++) e += Math.hypot(V[2 * k] - gt[2 * k], V[2 * k + 1] - gt[2 * k + 1]);
+                e /= NV; stats.err.push(e);
+            } else stats.err.push(NaN);
+            stats.planar.push(planarBaseline(gt));
+            render(state, gt);
+            report(state, e);
+            sampleT++;
+        }
+
+        function summary() {
+            const ok = stats.err.filter(Number.isFinite);
+            const sorted = ok.slice().sort((a, b) => a - b);
+            return {
+                frames: stats.err.length, trackedFrames: ok.length, lost: stats.lost,
+                meanVertexErrPx: +meanOf(ok).toFixed(2), medianVertexErrPx: +(sorted[sorted.length >> 1] || NaN).toFixed(2),
+                maxVertexErrPx: +Math.max(...ok).toFixed(2), lastVertexErrPx: +(ok[ok.length - 1] || NaN).toFixed(2),
+                bestHomographyErrPx: +meanOf(stats.planar).toFixed(2), points: pts.length,
+                msPerFrame: +(stats.ms / Math.max(1, stats.n)).toFixed(1)
+            };
+        }
+        function report(state, e) {
+            window.__debug = summary();
+            const s = window.__debug;
+            $('info').textContent =
+                `state ${state}   frame ${frameNo}   registration: ${Math.round(100 * quality)} % of the reference agrees, outline found at ${Math.round(100 * contourSupport)} %   ${pts.length} LK points   ${s.msPerFrame} ms/frame (tracking only)\n` +
+                (mode === 'sample'
+                    ? `vertex error now ${Number.isFinite(e) ? e.toFixed(2) : '-'} px   mean ${s.meanVertexErrPx} px   median ${s.medianVertexErrPx} px   max ${s.maxVertexErrPx} px over ${s.frames} frames\n` +
+                      `(for comparison: the best possible single homography would be off by ${s.bestHomographyErrPx} px on average)`
+                    : mode === 'video'
+                        ? 'Real footage, no ground truth. Folds hide parts of the flag; the mesh is weakest at the free (right) end. Show "Reference warped by the mesh" to see how well the model fits.'
+                        : 'Bend the printed page slowly; press "Re-detect" with the page flat if the mesh drifts.');
+        }
+
+        function loop() {
+            if (!running) return;
+            if (mode === 'sample') sampleStep();
+            else if ((mode === 'camera' || mode === 'video') && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+                lastVideoTime = video.currentTime;
+                vctx.drawImage(video, 0, 0, FW, FH);
+                frame.data.set(vctx.getImageData(0, 0, FW, FH).data);
+                const state = step(); render(state, null); report(state, NaN);
+            }
+            kick();
+        }
+        // at most one pending animation frame, so stop + start quickly never runs two loops at once
+        let pending = false;
+        function kick() { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; loop(); }); } }
+        function restart() { tracking = false; frameNo = 0; sampleT = 0; pts = []; lastGood = null; resetStats(); }
+        function stopCam() { if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; } video.srcObject = null; }
+        // stop whatever source is running (both buttons are start / stop toggles)
+        function stopAll() {
+            running = false; mode = 'idle';
+            video.pause(); stopCam(); video.removeAttribute('src'); video.load();
+            $('btnSample').textContent = 'Play sample'; $('btnCam').textContent = 'Camera'; $('btnPause').textContent = 'Pause';
+        }
+        // the reference image belongs to the sample: flag drawing for the real video, graf1 for the synthetic bend
+        function useReference(which) { if (refName !== which) { setReference(refImgs[which]); refName = which; } }
+        let refImgs = {}, refName = null;
+
+        let background;
+        window.Module = { onRuntimeInitialized() {
+            orb = new cv.ORB(1500); matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
+            lkWin = new cv.Size(21, 21);
+            lkCrit = new cv.TermCriteria(cv.TermCriteria_EPS | cv.TermCriteria_COUNT, 20, 0.03);
+            frame = new cv.Mat(FH, FW, cv.CV_8UC4); gray = new cv.Mat(); prevGray = new cv.Mat();
+            for (let l = 0; l < NLEV; l++) { FP.push(new cv.Mat()); FGX.push(new cv.Mat()); FGY.push(new cv.Mat()); }
+            buildReg();
+            const imgs = ['butterfly_target.jpg', 'synth_background.jpg', 'flag_mexico_frame_ref.jpg'].map(src => new Promise((res, rej) => {
+                const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = src;
+            }));
+            Promise.all(imgs).then(([tgt, desk, flag]) => {
+                const c = document.createElement('canvas'); c.width = FW; c.height = FH;
+                c.getContext('2d').drawImage(desk, 0, 0, FW, FH);
+                background = cv.imread(c);
+                refImgs = { synth: tgt, flag };
+                useReference('flag');
+                $('status').textContent = 'OpenCV.js is ready';
+                ['btnSample', 'btnPause', 'btnCam', 'btnReset'].forEach(id => $(id).disabled = false);
+            });
+        } };
+
+        $('btnSample').onclick = async () => {
+            if (mode === 'sample' || mode === 'video') { stopAll(); $('status').textContent = 'Sample stopped'; return; }
+            stopAll();
+            if ($('sampleSel').value === 'synth') {
+                useReference('synth'); restart(); mode = 'sample';
+                $('status').textContent = 'Sample running (synthetic bend of a real photo, known ground truth)';
+            } else {
+                useReference('flag'); restart();
+                video.src = 'flag_mexico.mp4'; video.loop = true; lastVideoTime = -1;
+                await video.play().catch(() => {}); mode = 'video';
+                $('status').textContent = 'Sample running (real video of a waving flag)';
+            }
+            running = true; $('btnSample').textContent = 'Stop'; kick();
+        };
+        $('sampleSel').onchange = () => { if (mode === 'sample' || mode === 'video') { stopAll(); $('btnSample').onclick(); } };
+        // Pause keeps the current frame on screen for inspection; the source buttons stop completely
+        $('btnPause').onclick = () => {
+            if (mode === 'idle') return;
+            running = !running; $('btnPause').textContent = running ? 'Pause' : 'Resume';
+            if (mode !== 'sample') running ? video.play().catch(() => {}) : video.pause();
+            if (running) kick();
+        };
+        $('btnReset').onclick = () => { tracking = false; lastGood = null; };
+        $('btnCam').onclick = async () => {
+            if (mode === 'camera') { stopAll(); $('status').textContent = 'Camera stopped'; return; }
+            try {
+                stopAll();
+                stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: 640, height: 480 }, audio: false });
+                video.srcObject = stream; await video.play();
+                restart(); mode = 'camera'; running = true; $('btnCam').textContent = 'Stop camera';
+                $('status').textContent = 'Camera running: hold the printed reference flat first, then bend it';
+                kick();
+            } catch (err) { $('status').textContent = 'Camera error: ' + err.message; }
+        };
+        $('targetFile').onchange = e => {
+            const f = e.target.files[0]; if (!f) return;
+            const im = new Image(); im.onload = () => { setReference(im); refName = 'custom'; restart(); }; im.src = URL.createObjectURL(f);
+        };
+
+        // Accuracy check for real footage (no ground truth): independent ORB matches reference -> frame (ratio test)
+        // are compared with where the fitted mesh puts the same reference point. Returns the median distance in px
+        // and how many matches agree within 5 px (wrong matches are included, so this is a pessimistic estimate).
+        // Uses AKAZE (a different detector + descriptor than the ORB features the tracker uses) so the check is
+        // independent of the tracker's own ORB matches.
+        let akaze = null;
+        function orbCheck() {
+            if (!akaze) akaze = new cv.AKAZE();
+            const kps = new cv.KeyPointVector(), desc = new cv.Mat(), none = new cv.Mat();
+            if (!ref.akKps) { ref.akKps = new cv.KeyPointVector(); ref.akDesc = new cv.Mat(); akaze.detectAndCompute(ref.gray, none, ref.akKps, ref.akDesc); }
+            akaze.detectAndCompute(gray, none, kps, desc); none.delete();
+            const d = [], src = [], dst = [];
+            if (desc.rows > 0) {
+                const mv = new cv.DMatchVectorVector();
+                matcher.knnMatch(ref.akDesc, desc, mv, 2);
+                for (let i = 0; i < mv.size(); i++) {
+                    const pair = mv.get(i);
+                    if (pair.size() === 2) {
+                        const m0 = pair.get(0), m1 = pair.get(1);
+                        if (m0.distance < 0.75 * m1.distance) {
+                            const a = ref.akKps.get(m0.queryIdx).pt, b = kps.get(m0.trainIdx).pt, loc = locate(ref.verts, a.x, a.y);
+                            if (loc) { const [px, py] = tracking ? predict(V, loc) : [1e9, 1e9]; d.push(Math.hypot(px - b.x, py - b.y)); src.push(a.x, a.y); dst.push(b.x, b.y); }
+                        }
+                    }
+                    pair.delete();
+                }
+                mv.delete();
+            }
+            kps.delete(); desc.delete();
+            // "verified" matches: inliers of a RANSAC homography fitted to the matches alone (10 px), which removes
+            // most wrong matches without looking at the mesh (the emblem is small enough to be nearly flat)
+            const dv = [];
+            if (d.length >= 8) {
+                const s = cv.matFromArray(d.length, 1, cv.CV_32FC2, src), t = cv.matFromArray(d.length, 1, cv.CV_32FC2, dst), mask = new cv.Mat();
+                const H = cv.findHomography(s, t, cv.RANSAC, 10, mask);
+                if (!H.empty()) for (let i = 0; i < d.length; i++) if (mask.data[i]) dv.push(d[i]);
+                [s, t, mask, H].forEach(m => m.delete());
+            }
+            if (dv.length < 8) dv.length = 0;
+            d.sort((a, b) => a - b); dv.sort((a, b) => a - b);
+            return { n: d.length, median: d.length ? d[d.length >> 1] : NaN, within5: d.filter(x => x < 5).length,
+                     nv: dv.length, medianV: dv.length ? dv[dv.length >> 1] : NaN, within5V: dv.filter(x => x < 5).length };
+        }
+
+        // Deterministic evaluation of the real flag video (seek + process every frame):  await __evalFlag()
+        window.__evalFlag = async (checkEvery = 5, maxFrames = 1e9) => {
+            stopAll(); useReference('flag'); restart();
+            video.src = 'flag_mexico.mp4'; video.loop = false;
+            await new Promise(r => { video.onloadeddata = r; }); video.onloadeddata = null;
+            mode = 'video';
+            const n = Math.min(maxFrames, Math.round(video.duration * 30)), states = [], ptsN = [], checks = [];
+            let firstLoss = -1, runs = [], run = 0; const qs = window.__qs = []; window.__checks = checks; const all = window.__all = [];
+            for (let i = 0; i < n; i++) {
+                await new Promise(r => { video.onseeked = r; video.currentTime = (i + 0.5) / 30; }); video.onseeked = null;
+                vctx.drawImage(video, 0, 0, FW, FH); frame.data.set(vctx.getImageData(0, 0, FW, FH).data);
+                const st = step(); render(st, null); report(st, NaN); states.push(st); qs.push(tracking ? quality : 0);
+                if (tracking) { ptsN.push(pts.length); run++; } else { if (run) runs.push(run); run = 0; }
+                if (st === 'lost' && firstLoss < 0) firstLoss = i;
+                if (i % checkEvery === 0) { const c = orbCheck(); c.frame = i; c.q = quality; c.cs = contourSupport; c.on = tracking; all.push(c); if (tracking) checks.push(c); }
+                if (i % 4 === 0) await new Promise(r => setTimeout(r, 0));
+            }
+            if (run) runs.push(run);
+            mode = 'idle';
+            const med = a => { const b = a.filter(Number.isFinite).sort((x, y) => x - y); return b.length ? b[b.length >> 1] : NaN; };
+            const tracked = states.filter(s => s === 'tracking' || s === 'detected').length;
+            return {
+                frames: n, trackedFrames: tracked, detections: states.filter(s => s === 'detected').length, losses: stats.lost,
+                firstLossFrame: firstLoss, longestRun: Math.max(0, ...runs), meanPoints: Math.round(ptsN.reduce((a, b) => a + b, 0) / Math.max(1, ptsN.length)),
+                orbChecks: checks.length, orbMatchesPerCheck: Math.round(checks.reduce((a, c) => a + c.n, 0) / Math.max(1, checks.length)),
+                medianOrbToMeshPx: +med(checks.map(c => c.median)).toFixed(2),
+                shareWithin5px: +(checks.reduce((a, c) => a + c.within5, 0) / Math.max(1, checks.reduce((a, c) => a + c.n, 0))).toFixed(3),
+                checkableFrames: all.filter(c => c.nv).length, goodOfCheckable: +(all.filter(c => c.nv && c.on && c.medianV < 5).length / Math.max(1, all.filter(c => c.nv).length)).toFixed(3),
+                verifiedChecks: checks.filter(c => c.nv).length, verifiedPerCheck: Math.round(checks.reduce((a, c) => a + c.nv, 0) / Math.max(1, checks.filter(c => c.nv).length)),
+                medianVerifiedPx: +med(checks.filter(c => c.nv).map(c => c.medianV)).toFixed(2),
+                verifiedWithin5px: +(checks.reduce((a, c) => a + c.within5V, 0) / Math.max(1, checks.reduce((a, c) => a + c.nv, 0))).toFixed(3),
+                meanQuality: +(qs.reduce((a, b) => a + b, 0) / n).toFixed(3), rejected: stats.rejected || 0,
+                msPerFrame: +(stats.ms / Math.max(1, stats.n)).toFixed(1)
+            };
+        };
+
+        // deterministic evaluation from the console:  await __evalDeform(200)
+        window.__evalDeform = async (n = 200, lambda = LAMBDA, mu = MU, eps = EPS) => {
+            LAMBDA = lambda; MU = mu; EPS = eps; stopAll(); useReference('synth'); restart(); mode = 'sample';
+            for (let i = 0; i < n; i++) { sampleStep(); if (i % 3 === 0) await new Promise(r => setTimeout(r, 0)); }
+            return summary();
+        };
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html>
+<!-- Template matching, minimal version. Needs template_eggs.jpg (image) and template_eggs_yolk.jpg (template) next to this file. -->
+<head><meta charset="utf-8"><title>Template matching (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="image" src="template_eggs.jpg" hidden> <img id="templ" src="template_eggs_yolk.jpg">
+<p id="info"></p>
+<canvas id="out"></canvas>
+
+<script>
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));
+    // 1. read the image to search and the small template (RGBA). Don't CSS-scale the <img>s.
+    const src = cv.imread('image');
+    const templ = cv.imread('templ');
+
+    // 2. slide the template over the image and score every position:
+    //    scores[y][x] = similarity of the template placed with its top-left corner at (x, y)
+    const scores = new cv.Mat();
+    cv.matchTemplate(src, templ, scores, cv.TM_CCOEFF_NORMED);
+
+    // 3. the best position is the maximum score (for TM_SQDIFF* methods it is the minimum: use minLoc)
+    const { maxLoc, maxVal } = cv.minMaxLoc(scores);
+
+    // 4. draw a box of the template's size there
+    cv.rectangle(src, maxLoc, new cv.Point(maxLoc.x + templ.cols, maxLoc.y + templ.rows), [234, 67, 53, 255], 4);
+    cv.imshow('out', src);
+    document.getElementById('info').textContent = `Best match at (${maxLoc.x}, ${maxLoc.y}), score ${maxVal.toFixed(3)}`;
+
+    // 5. free the Mats
+    src.delete(); templ.delete(); scores.delete();
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

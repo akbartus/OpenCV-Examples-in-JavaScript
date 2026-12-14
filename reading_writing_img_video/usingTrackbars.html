@@ -1,52 +1,73 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
-    <meta charset="utf-8">
-    <title>Using Trackbars in OpenCV.js</title>
-    <script async src="https://docs.opencv.org/4.8.0/opencv.js" type="text/javascript"></script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Using trackbars · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 360px; }
+        .row figure img, .row figure canvas { width: 100%; }
+    </style>
 </head>
 
 <body>
-    <p id="status">OpenCV.js is loading...</p>
-    <div>
-        <!-- Make sure that images of the same size as canvas -->
-        <img src="img1.png" id="imgInput1">
-        <img src="img2.png" id="imgInput2">
-        <canvas id="canvasOutput"></canvas>
+    <h1>Using trackbars (sliders)</h1>
+    <p class="lead">OpenCV's desktop <code>createTrackbar</code> does not exist in the browser — an
+        <code>&lt;input type="range"&gt;</code> does the same job. Here the slider sets the weight α of a linear
+        blend: <code>dst = α·img1 + (1−α)·img2</code> (<code>cv.addWeighted</code>).</p>
+    <span id="status">Loading OpenCV.js…</span>
 
-        Weight: <input type="range" id="trackbar" value="50" min="0" max="100" step="1">
-        <input type="text" id="weightValue" size="3" value="50" />
+    <div class="toolbar">
+        <label>Weight α <input type="range" id="trackbar" value="50" min="0" max="100" step="1"> <span id="weightValue">0.50</span></label>
     </div>
-    <script type="text/javascript">
-        /* Call Emscripten to get even onRunTimeInitialized. 
-        Otherwise it will throw an error if we want to smth that uses opencv */
-        let Module = {
-            onRuntimeInitialized() {
-                document.getElementById('status').innerHTML = 'OpenCV.js is ready.';
-                onOpenCvReady()
-            }
-        };
-        function onOpenCvReady() {
-            let x = document.createElement('INPUT');
-            x.setAttribute('type', 'range');
-            document.querySelector("#trackbar").addEventListener("input", function () {
-                let trackbar = document.getElementById('trackbar');
-                let alpha = trackbar.value / trackbar.max;
-                let beta = (1.0 - alpha);
-                let src1 = cv.imread('imgInput1');
-                let src2 = cv.imread('imgInput2');
-                let dst = new cv.Mat();
-                cv.addWeighted(src1, alpha, src2, beta, 0.0, dst, -1);
-                cv.imshow('canvasOutput', dst);
-                dst.delete();
-                src1.delete();
-                src2.delete();
-            })
+    <div class="row">
+        <figure><img src="trackbar_a.jpg" id="imgInput1" alt="Image 1"><figcaption>img1 (α)</figcaption></figure>
+        <figure><img src="trackbar_b.jpg" id="imgInput2" alt="Image 2"><figcaption>img2 (1 − α)</figcaption></figure>
+        <figure><canvas id="canvasOutput"></canvas><figcaption>Blend</figcaption></figure>
+    </div>
+
+    <p class="lead" style="font-size: 0.85em">Sample photos: <a href="https://commons.wikimedia.org/wiki/File:Price_Building_illuminated_at_night_in_Quebec_City.jpg">"Price Building illuminated at night in Quebec City"</a> by Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>, via Wikimedia Commons; cropped to 4:3 and resized<br>
+        <a href="https://commons.wikimedia.org/wiki/File:Chateau_Frontenac_illuminated_at_night_in_Quebec_City.jpg">"Chateau Frontenac illuminated at night in Quebec City"</a> by Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>, via Wikimedia Commons; cropped to 4:3 and resized.</p>
+    <script>
+        const $ = id => document.getElementById(id);
+        // cv.imread(<img>) uses the *displayed* size of the image (CSS may shrink it), so read the
+        // image at its natural size through an off-screen canvas instead.
+        function imreadNatural(im) {
+            const c = document.createElement('canvas');
+            c.width = im.naturalWidth; c.height = im.naturalHeight;
+            c.getContext('2d').drawImage(im, 0, 0);
+            return cv.imread(c);
+        }
+        // resolves when every <img> on the page has finished loading
+        const imagesLoaded = () => Promise.all([...document.images].map(im => im.complete ? 0 : new Promise(r => im.onload = im.onerror = r)));
+        let src1, src2, dst;     // read the images once, not on every slider move
+
+        function blend() {
+            const alpha = $('trackbar').value / $('trackbar').max;
+            $('weightValue').textContent = alpha.toFixed(2);
+            cv.addWeighted(src1, alpha, src2, 1 - alpha, 0.0, dst, -1);
+            cv.imshow('canvasOutput', dst);
+            window.__debug = { alpha, pixel0: Array.from(dst.ucharPtr(0, 0)) };
         }
 
-
+        window.Module = {
+            async onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                await imagesLoaded();
+                src1 = imreadNatural($('imgInput1'));
+                src2 = imreadNatural($('imgInput2'));
+                // addWeighted needs both images to have the same size and type
+                if (src2.cols !== src1.cols || src2.rows !== src1.rows) cv.resize(src2, src2, new cv.Size(src1.cols, src1.rows));
+                dst = new cv.Mat();
+                blend();
+                $('trackbar').addEventListener('input', blend);
+            }
+        };
     </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

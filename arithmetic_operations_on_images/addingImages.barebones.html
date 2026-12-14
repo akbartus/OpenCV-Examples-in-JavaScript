@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<!-- Adding images, minimal version. Needs add_fireworks.jpg and add_city.jpg next to this file. -->
+<head><meta charset="utf-8"><title>Adding images (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="img1" src="add_fireworks.jpg"> <img id="img2" src="add_city.jpg">
+<canvas id="out"></canvas>
+
+<script>
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));   // wait until both images are loaded
+
+    // 1. image -> cv.Mat (RGBA, 8 bits per channel). cv.imread uses the displayed size: don't CSS-scale the <img>.
+    const src1 = cv.imread('img1');
+    const src2 = cv.imread('img2');
+
+    // 2. cv.add needs two inputs of the same size and type
+    cv.resize(src2, src2, new cv.Size(src1.cols, src1.rows));
+
+    // 3. add pixel by pixel. OpenCV saturates: 250 + 10 = 255 (plain typed-array maths would wrap to 4)
+    const dst = new cv.Mat();
+    cv.add(src1, src2, dst);          // optional 4th/5th arguments: a mask and the output depth (-1 = same)
+
+    // 4. show the result on the canvas
+    cv.imshow('out', dst);
+
+    // 5. Mats live in WebAssembly memory, not in the JS heap: always delete them
+    src1.delete(); src2.delete(); dst.delete();
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

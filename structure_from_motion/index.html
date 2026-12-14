@@ -1,0 +1,820 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Structure from Motion · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        /* page-local styles */
+        .strip { display: flex; gap: 12px; flex-wrap: wrap; margin: 12px 0; }
+        .strip canvas { width: 150px; cursor: pointer; }
+        .strip figure.sel canvas { outline: 3px solid var(--primary); }
+        #view3d { width: 100%; max-width: 960px; height: 540px; border-radius: var(--radius);
+                  box-shadow: var(--elev-1); background: #101114; overflow: hidden; }
+        #view3d canvas { box-shadow: none; border-radius: 0; max-width: none; }
+        table.stats { border-collapse: collapse; font: 400 13px var(--mono); margin: 12px 0; }
+        table.stats th, table.stats td { border-bottom: 1px solid var(--outline); padding: 4px 12px; text-align: right; }
+        table.stats th:first-child, table.stats td:first-child { text-align: left; }
+        .note { color: var(--on-surface-variant); font-size: 14px; max-width: 960px; }
+    </style>
+    <script type="importmap">
+        { "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        } }
+    </script>
+</head>
+<body>
+    <h1>Structure from Motion</h1>
+    <p class="lead">Recover a sparse 3D point cloud and the camera poses from a few ordinary photos.
+        Features are matched between every pair of images, the pair with the best baseline is reconstructed
+        from its essential matrix, and every further photo is added with PnP (2D–3D matches) before new points are triangulated.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <button id="run" disabled>Reconstruct</button>
+        <button class="outlined" id="densify" disabled>Densify</button>
+        <label>Sample <select id="sample"></select></label>
+        <label>Features <select id="detector">
+            <option value="akaze">AKAZE</option>
+            <option value="orb">ORB (4000)</option>
+        </select></label>
+        <label><input type="checkbox" id="crossCheck" checked> cross-check</label>
+        <label>Own photos (2–10) <input type="file" id="files" accept="image/*" multiple></label>
+    </div>
+    <div class="toolbar">
+        <label>Focal guess f = <input type="range" id="focal" min="0.5" max="2.5" step="0.01" value="1.2">
+            <span id="focalTxt">1.20 × max(w,h)</span></label>
+        <span class="note" id="focalNote"></span>
+        <label>Refinement passes <input type="number" id="iters" min="0" max="20" value="5"></label>
+        <button class="outlined" id="rerun" disabled>Re-run with new f</button>
+    </div>
+
+    <h3>Images</h3>
+    <div class="strip" id="strip"></div>
+    <p class="note" id="credit"></p>
+
+    <h3>Matches of the selected pair</h3>
+    <div class="toolbar">
+        <label>View A <select id="pairA"></select></label>
+        <label>View B <select id="pairB"></select></label>
+        <label><input type="checkbox" id="showOutliers"> show rejected matches</label>
+        <label><input type="checkbox" id="showEpi" checked> epipolar lines</label>
+    </div>
+    <figure><canvas id="pairCanvas" width="10" height="10"></canvas>
+        <figcaption id="pairCap">Green: matches that agree with the fundamental matrix (RANSAC). Coloured lines: epipolar lines from computeCorrespondEpilines.</figcaption></figure>
+
+    <h3>3D reconstruction</h3>
+    <div class="toolbar">
+        <label><input type="radio" name="cloud" value="sparse" checked> sparse</label>
+        <label><input type="radio" name="cloud" value="dense" disabled> dense</label>
+        <span class="note" id="denseInfo">Densify rectifies neighbouring photo pairs with the camera poses found above (stereoRectify) and matches every pixel with StereoSGBM.</span>
+    </div>
+    <div id="view3d"></div>
+    <p class="note">Drag to orbit, scroll to zoom, right-drag to pan. Coloured dots are triangulated points
+        (colour taken from the photo); the wire pyramids are the recovered cameras (first camera blue, the others orange).
+        The overall scale is arbitrary: SfM from photos alone can never know metres, so the first baseline is set to 1.</p>
+
+    <table class="stats" id="stats"></table>
+    <pre id="info"></pre>
+
+    <p class="note"><b>Why calibration matters.</b> The essential matrix, PnP and triangulation all work in
+        <i>calibrated</i> coordinates, i.e. they need the camera matrix K (focal length in pixels, principal point).
+        These photos come without calibration. Where the photo's EXIF data gives the focal length in 35 mm-equivalent
+        terms, f in pixels ≈ f<sub>35</sub> / 36 mm × the longer image side; otherwise we guess f ≈ 1.2 × the longer
+        side (a field of view of ~45°). The principal point is put at the image centre. A wrong f bends the reconstruction
+        (angles and depth ratios are off, walls that should be flat curve or shear) and raises the reprojection error;
+        try the slider and watch the numbers. For real work, calibrate the camera once with a chessboard
+        (<code>calibrateCamera</code>), and also correct lens distortion, which is ignored here.</p>
+    <p class="note"><b>What is simplified.</b> There is no full bundle adjustment (joint non-linear optimisation of all
+        cameras and points). Instead, the optional refinement alternates between re-estimating each camera with
+        <code>solvePnPRefineLM</code> and re-estimating each point with a few Gauss–Newton steps in JavaScript, then drops
+        observations with a reprojection error above 4 px. That reduces the error, but drift over long sequences is
+        not corrected the way a real BA (Ceres, g2o, COLMAP) would. No loop closure, no distortion model.
+        The <a href="pipeline.html">full pipeline page</a> adds a real bundle adjustment, ICP merging and a ground-truth check.</p>
+    <p class="note"><b>Taking your own photos.</b> Walk around the object and take a photo every 10–20°; do not just
+        turn on the spot. If the camera only rotates, every match is explained by one homography, there is no parallax and
+        no depth can be triangulated (the page detects this and says so). Keep zoom fixed, avoid shiny or blank surfaces.</p>
+    <h3>Sample credits</h3>
+    <div class="note" id="allCredits"></div>
+
+    <script src="../rapid_3d_tracking/opencv_rapid.js"></script>
+    <script type="module">
+    /* =====================================================================================
+     * Incremental sparse Structure from Motion, step by step
+     *
+     *  1. Features      AKAZE (or ORB) keypoints + binary descriptors for every image.
+     *  2. Matching      For every image pair: 2-nearest-neighbour matching with Lowe's ratio test
+     *                   (+ optional cross-check), then a RANSAC fundamental matrix keeps only matches
+     *                   that are consistent with *some* two-view geometry (this does not need K).
+     *  3. Tracks        Matches are chained into "tracks": one track = one physical 3D point seen
+     *                   in several images (union-find over (image, keypoint) nodes).
+     *  4. Initial pair  For every pair, recoverPose (essential matrix + cheirality check) gives R, t;
+     *                   we triangulate and choose the pair with the most points that have enough
+     *                   triangulation angle (= a good baseline). Camera A = [I|0], camera B = [R|t].
+     *  5. Add views     The unregistered image that sees the most already-reconstructed tracks is
+     *                   placed with solvePnPRansac (2D keypoint <-> 3D point) + solvePnPRefineLM,
+     *                   then tracks seen by it and an earlier camera are triangulated.
+     *  6. Refinement    A few passes of "resection-intersection": refine each camera with PnP-LM,
+     *                   refine each 3D point with Gauss-Newton, drop observations with error > 4 px.
+     *                   (This is a cheap substitute for bundle adjustment, not the real thing.)
+     *  7. Display       Matches + epipolar lines for a chosen pair, a three.js point cloud with
+     *                   camera frustums, and per-view statistics.
+     * ===================================================================================== */
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { DATASETS } from './datasets.js';
+    import { densify } from './dense.js';   // dense optical flow + triangulation (shared with pipeline.html)
+
+    const $ = id => document.getElementById(id);
+    const tick = () => new Promise(r => setTimeout(r, 0));   // let the browser breathe between steps
+
+    // photo sets (files, focal length from EXIF, credits) live in datasets.js
+    let current = { window: 0, loop: false };   // pair-selection settings of the loaded set
+    const MAX_KP = 5000;        // strongest keypoints kept per image (matching cost grows with N^2)
+    const RATIO = 0.8;          // Lowe's ratio test
+    const F_THRESH = 1.5;       // px, RANSAC threshold of the fundamental matrix
+    const REPROJ_MAX = 4.0;     // px, max reprojection error of an accepted observation
+    const MIN_ANGLE = 1.5;      // degrees, min triangulation angle of a new point
+    const MAX_SIDE = 1000;      // user uploads are scaled down to this
+
+    let views = [];   // { name, canvas, w, h, kp: Float64Array(2N), desc: cv.Mat, K, R, t, registered, ... }
+    let pairs = {};   // key "i-j" (i<j) -> { i, j, matches: [[ki,kj]], inl: [[ki,kj]], F }
+    let tracks = [];  // { obs: [[view, kp]], X: [x,y,z] | null, bad: Set of views, color: [r,g,b] }
+    let kpTrack = []; // kpTrack[view][kp] = track id or -1
+    let initPair = null;
+
+    // ---------- 1. load images ----------------------------------------------------------
+    function loadImage(src) {
+        return new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = src; });
+    }
+    function toCanvas(im, maxSide) {
+        const s = Math.min(1, maxSide / Math.max(im.naturalWidth, im.naturalHeight));
+        const c = document.createElement('canvas');
+        c.width = Math.round(im.naturalWidth * s); c.height = Math.round(im.naturalHeight * s);
+        c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+        return c;
+    }
+    function freeViews() {
+        for (const v of views) v.desc && v.desc.delete();
+        views = []; pairs = {}; tracks = []; kpTrack = []; initPair = null;
+    }
+    async function setImages(list) {   // list: [{name, canvas}]
+        freeViews();
+        views = list.map(({ name, canvas }) => ({ name, canvas, w: canvas.width, h: canvas.height,
+            pixels: canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data }));
+        buildStrip();
+    }
+
+    // ---------- 2. features -------------------------------------------------------------
+    function detectFeatures(v, kind) {
+        const rgba = cv.imread(v.canvas), gray = new cv.Mat();
+        cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+        const det = kind === 'orb' ? new cv.ORB(MAX_KP) : new cv.AKAZE();
+        let kpv = new cv.KeyPointVector();
+        const desc = new cv.Mat(), none = new cv.Mat();
+        // AKAZE: start a bit more sensitive than the default 0.001 and lower the threshold further
+        // on weakly textured images until we have enough keypoints
+        let thr = 0.0002;
+        while (true) {
+            if (kind !== 'orb') det.setThreshold(thr);
+            det.detect(gray, kpv, none);
+            if (kind === 'orb' || kpv.size() >= 2500 || thr < 0.00002) break;
+            thr /= 2.5;
+        }
+        if (kpv.size() > MAX_KP) {   // keep only the strongest responses
+            const all = []; for (let i = 0; i < kpv.size(); i++) all.push(kpv.get(i));
+            all.sort((a, b) => b.response - a.response);
+            const keep = new cv.KeyPointVector(); all.slice(0, MAX_KP).forEach(k => keep.push_back(k));
+            kpv.delete(); kpv = keep;
+        }
+        det.compute(gray, kpv, desc);   // descriptors for the kept keypoints
+        const n = kpv.size(), kp = new Float64Array(2 * n);
+        for (let i = 0; i < n; i++) { const p = kpv.get(i).pt; kp[2 * i] = p.x; kp[2 * i + 1] = p.y; }
+        v.kp = kp; v.desc = desc;
+        rgba.delete(); gray.delete(); kpv.delete(); none.delete(); det.delete();
+    }
+
+    // ---------- 3. pairwise matching + fundamental-matrix RANSAC -------------------------
+    function knnRatio(matcher, d1, d2) {           // returns Map queryIdx -> trainIdx
+        const mv = new cv.DMatchVectorVector(), out = new Map();
+        matcher.knnMatch(d1, d2, mv, 2);
+        for (let i = 0; i < mv.size(); i++) {
+            const m = mv.get(i);
+            if (m.size() === 2) { const a = m.get(0), b = m.get(1); if (a.distance < RATIO * b.distance) out.set(a.queryIdx, a.trainIdx); }
+            m.delete();
+        }
+        mv.delete();
+        return out;
+    }
+    function ptsMat(v, idx) {                       // N x 1 CV_64FC2 of keypoints idx of view v
+        const a = new Float64Array(2 * idx.length);
+        idx.forEach((k, n) => { a[2 * n] = v.kp[2 * k]; a[2 * n + 1] = v.kp[2 * k + 1]; });
+        return cv.matFromArray(idx.length, 1, cv.CV_64FC2, a);
+    }
+    function matchPair(i, j, crossCheck) {
+        const A = views[i], B = views[j];
+        const matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
+        const ab = knnRatio(matcher, A.desc, B.desc);
+        const ba = crossCheck ? knnRatio(matcher, B.desc, A.desc) : null;
+        matcher.delete();
+        const matches = [];
+        for (const [qa, tb] of ab) if (!ba || ba.get(tb) === qa) matches.push([qa, tb]);
+        const pr = { i, j, matches, inl: [], F: null, hInl: 0 };
+        if (matches.length >= 15) {
+            const p1 = ptsMat(A, matches.map(m => m[0])), p2 = ptsMat(B, matches.map(m => m[1])), mask = new cv.Mat();
+            const F = cv.findFundamentalMat(p1, p2, cv.FM_RANSAC, F_THRESH, 0.999, 2000, mask);
+            if (F.rows === 3 && F.cols === 3) {
+                pr.F = Array.from(F.data64F);
+                pr.inl = matches.filter((m, n) => mask.data[n]);
+            }
+            // homography test: if a single homography explains (almost) all matches, the camera only
+            // rotated (or the scene is one plane) - then there is no parallax and no depth to recover
+            p1.delete(); p2.delete(); mask.delete(); F.delete();
+            if (pr.inl.length >= 8) {
+                const q1 = ptsMat(A, pr.inl.map(m => m[0])), q2 = ptsMat(B, pr.inl.map(m => m[1]));
+                const hMask = new cv.Mat(), H = cv.findHomography(q1, q2, cv.RANSAC, 3.0, hMask);
+                pr.hInl = H.rows ? cv.countNonZero(hMask) : 0;
+                [q1, q2, hMask, H].forEach(x => x.delete());
+            }
+        }
+        pairs[i + '-' + j] = pr;
+    }
+    const getPair = (i, j) => i < j ? pairs[i + '-' + j] : pairs[j + '-' + i];
+
+    // ---------- 4. tracks (union-find) ---------------------------------------------------
+    function buildTracks() {
+        const off = [0]; views.forEach(v => off.push(off[off.length - 1] + v.kp.length / 2));
+        const parent = new Int32Array(off[views.length]).map((_, n) => n);
+        const find = x => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+        for (const key in pairs) {
+            const p = pairs[key];
+            for (const [a, b] of p.inl) { const ra = find(off[p.i] + a), rb = find(off[p.j] + b); if (ra !== rb) parent[ra] = rb; }
+        }
+        const groups = new Map();
+        views.forEach((v, vi) => {
+            for (let k = 0; k < v.kp.length / 2; k++) {
+                const r = find(off[vi] + k);
+                if (!groups.has(r)) groups.set(r, []);
+                groups.get(r).push([vi, k]);
+            }
+        });
+        tracks = []; kpTrack = views.map(v => new Int32Array(v.kp.length / 2).fill(-1));
+        for (const obs of groups.values()) {
+            if (obs.length < 2) continue;
+            const seen = new Set(obs.map(o => o[0]));
+            if (seen.size !== obs.length) continue;        // two keypoints of one image in one track: ambiguous, drop
+            const id = tracks.length;
+            const [v0, k0] = obs[0], V = views[v0];
+            const px = 4 * (Math.round(V.kp[2 * k0 + 1]) * V.w + Math.round(V.kp[2 * k0]));
+            tracks.push({ obs, X: null, bad: new Set(), color: [V.pixels[px], V.pixels[px + 1], V.pixels[px + 2]] });
+            for (const [vi, k] of obs) kpTrack[vi][k] = id;
+        }
+    }
+
+    // ---------- small linear-algebra helpers (row-major 3x3 arrays) ----------------------
+    const matT = R => [R[0], R[3], R[6], R[1], R[4], R[7], R[2], R[5], R[8]];
+    const mulMV = (R, x) => [R[0] * x[0] + R[1] * x[1] + R[2] * x[2], R[3] * x[0] + R[4] * x[1] + R[5] * x[2], R[6] * x[0] + R[7] * x[1] + R[8] * x[2]];
+    const center = v => mulMV(matT(v.R), v.t).map(c => -c);          // C = -R^T t
+    function project(v, X) {                                          // -> [u, v, depth]
+        const c = mulMV(v.R, X); c[0] += v.t[0]; c[1] += v.t[1]; c[2] += v.t[2];
+        return [v.f * c[0] / c[2] + v.cx, v.f * c[1] / c[2] + v.cy, c[2]];
+    }
+    function reprojErr(vi, k, X) {
+        const v = views[vi], p = project(v, X);
+        if (p[2] <= 0) return Infinity;
+        return Math.hypot(p[0] - v.kp[2 * k], p[1] - v.kp[2 * k + 1]);
+    }
+    function angleDeg(X, va, vb) {
+        const a = center(va), b = center(vb);
+        const r1 = [X[0] - a[0], X[1] - a[1], X[2] - a[2]], r2 = [X[0] - b[0], X[1] - b[1], X[2] - b[2]];
+        const d = (r1[0] * r2[0] + r1[1] * r2[1] + r1[2] * r2[2]) / (Math.hypot(...r1) * Math.hypot(...r2));
+        return Math.acos(Math.min(1, Math.max(-1, d))) * 180 / Math.PI;
+    }
+    function Kmat(v) { return cv.matFromArray(3, 3, cv.CV_64F, [v.f, 0, v.cx, 0, v.f, v.cy, 0, 0, 1]); }
+    function Pmat(v) {   // 3x4 projection matrix K [R|t]
+        const R = v.R, t = v.t, P = new Array(12);
+        const Rt = [R[0], R[1], R[2], t[0], R[3], R[4], R[5], t[1], R[6], R[7], R[8], t[2]];
+        const Kv = [v.f, 0, v.cx, 0, v.f, v.cy, 0, 0, 1];
+        for (let r = 0; r < 3; r++) for (let c = 0; c < 4; c++)
+            P[4 * r + c] = Kv[3 * r] * Rt[c] + Kv[3 * r + 1] * Rt[4 + c] + Kv[3 * r + 2] * Rt[8 + c];
+        return cv.matFromArray(3, 4, cv.CV_64F, P);
+    }
+
+    // triangulate tracks seen by views a and b with cv.triangulatePoints; returns [[trackId, X]]
+    function triangulate(a, b, ids) {
+        if (!ids.length) return [];
+        const n = ids.length, A = new Float64Array(2 * n), B = new Float64Array(2 * n);
+        const ka = ids.map(id => tracks[id].obs.find(o => o[0] === a)[1]);
+        const kb = ids.map(id => tracks[id].obs.find(o => o[0] === b)[1]);
+        for (let m = 0; m < n; m++) {     // 2 x N layout: first row x, second row y
+            A[m] = views[a].kp[2 * ka[m]]; A[n + m] = views[a].kp[2 * ka[m] + 1];
+            B[m] = views[b].kp[2 * kb[m]]; B[n + m] = views[b].kp[2 * kb[m] + 1];
+        }
+        const P1 = Pmat(views[a]), P2 = Pmat(views[b]);
+        const m1 = cv.matFromArray(2, n, cv.CV_64F, A), m2 = cv.matFromArray(2, n, cv.CV_64F, B), out = new cv.Mat();
+        cv.triangulatePoints(P1, P2, m1, m2, out);
+        const d = out.type() === cv.CV_64F ? out.data64F : out.data32F, res = [];
+        for (let m = 0; m < n; m++) {
+            const w = d[3 * n + m];
+            if (Math.abs(w) < 1e-12) continue;
+            const X = [d[m] / w, d[n + m] / w, d[2 * n + m] / w];
+            // accept only points in front of both cameras, with small error and enough parallax
+            if (reprojErr(a, ka[m], X) < REPROJ_MAX && reprojErr(b, kb[m], X) < REPROJ_MAX && angleDeg(X, views[a], views[b]) >= MIN_ANGLE)
+                res.push([ids[m], X]);
+        }
+        [P1, P2, m1, m2, out].forEach(x => x.delete());
+        return res;
+    }
+
+    // ---------- 5. two-view initialisation ----------------------------------------------
+    function poseFromPair(i, j) {   // recoverPose on the F-inliers -> { R, t, nPose }
+        const p = getPair(i, j);
+        if (!p || p.inl.length < 30) return null;
+        const p1 = ptsMat(views[i], p.inl.map(m => m[0])), p2 = ptsMat(views[j], p.inl.map(m => m[1]));
+        const K1 = Kmat(views[i]), K2 = Kmat(views[j]), dist = new cv.Mat();
+        const E = new cv.Mat(), R = new cv.Mat(), t = new cv.Mat(), mask = new cv.Mat();
+        const nPose = cv.recoverPose(p1, p2, K1, dist, K2, dist, E, R, t, cv.RANSAC, 0.999, 1.0, mask);
+        const res = { R: Array.from(R.data64F), t: Array.from(t.data64F), nPose };
+        [p1, p2, K1, K2, dist, E, R, t, mask].forEach(x => x.delete());
+        return res;
+    }
+    function tryInit(i, j) {
+        const pose = poseFromPair(i, j);
+        if (!pose) return null;
+        views.forEach(v => { v.registered = false; });
+        Object.assign(views[i], { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] });
+        Object.assign(views[j], { R: pose.R, t: pose.t });
+        const ids = tracks.map((tr, id) => id).filter(id => tracks[id].obs.some(o => o[0] === i) && tracks[id].obs.some(o => o[0] === j));
+        const pts = triangulate(i, j, ids);
+        const angles = pts.map(([, X]) => angleDeg(X, views[i], views[j])).sort((a, b) => a - b);
+        return { i, j, pose, pts, medAngle: angles.length ? angles[angles.length >> 1] : 0 };
+    }
+    function initialise(report) {
+        let best = null;
+        for (const [i, j] of pairList(views.length, current.window, current.loop)) {
+            const r = tryInit(i, j);
+            if (!r) continue;
+            const p = getPair(i, j), hRatio = p.hInl / Math.max(1, p.inl.length);
+            r.hRatio = hRatio;
+            report.push(`  ${i + 1}-${j + 1}: F inliers ${p.inl.length}, homography explains ${(100 * hRatio).toFixed(0)}%, recoverPose inliers ${r.pose.nPose}, good points ${r.pts.length}, median angle ${r.medAngle.toFixed(1)}°`);
+            // score = number of well-triangulated points; tiny-baseline pairs give few points above MIN_ANGLE
+            if (!best || r.pts.length > best.pts.length) best = r;
+        }
+        if (!best || best.pts.length < 15) {
+            const rot = best && best.hRatio > 0.85;
+            if (rot) report.push('', 'A homography explains almost all matches: the camera only ROTATED between these shots (or the scene is',
+                'a single plane). Without translation there is no parallax, so depth cannot be triangulated.',
+                'Such photos can be stitched into a panorama, but not reconstructed: walk around the object instead.');
+            throw new Error(rot ? 'no baseline (pure rotation), see the log below' : 'no image pair with enough baseline / matches');
+        }
+        // re-apply the best one (tryInit overwrote the poses while testing other pairs)
+        const b = tryInit(best.i, best.j);
+        for (const t of tracks) { t.X = null; t.bad.clear(); }
+        for (const [id, X] of b.pts) tracks[id].X = X;
+        views[b.i].registered = views[b.j].registered = true;
+        views[b.i].order = 1; views[b.j].order = 2;
+        initPair = [b.i, b.j];
+        return report;
+    }
+
+    // ---------- 6. adding more views with PnP ----------------------------------------------
+    function correspondences(vi) {   // 2D-3D pairs for view vi -> { ids, kps }
+        const ids = [], kps = [];
+        kpTrack[vi].forEach((id, k) => { if (id >= 0 && tracks[id].X && !tracks[id].bad.has(vi)) { ids.push(id); kps.push(k); } });
+        return { ids, kps };
+    }
+    function pnp(vi, ransac) {
+        const v = views[vi], { ids, kps } = correspondences(vi);
+        if (ids.length < 8) return 0;
+        const obj = cv.matFromArray(ids.length, 1, cv.CV_64FC3, ids.flatMap(id => tracks[id].X));
+        const img = ptsMat(v, kps), K = Kmat(v), dist = new cv.Mat();
+        const rvec = new cv.Mat(), Rm = new cv.Mat(), inl = new cv.Mat();
+        // in the refinement pass we start from the current pose; for RANSAC tvec is an output
+        const tvec = ransac ? new cv.Mat() : cv.matFromArray(3, 1, cv.CV_64F, v.t);
+        let nIn = ids.length, ok = true;
+        if (ransac) {
+            ok = cv.solvePnPRansac(obj, img, K, dist, rvec, tvec, false, 1000, REPROJ_MAX, 0.999, inl, cv.SOLVEPNP_EPNP);
+            nIn = inl.rows;
+            if (ok && nIn >= 8) {   // refine on inliers only
+                const keep = Array.from(inl.data32S);
+                const o2 = cv.matFromArray(nIn, 1, cv.CV_64FC3, keep.flatMap(n => tracks[ids[n]].X));
+                const i2 = ptsMat(v, keep.map(n => kps[n]));
+                cv.solvePnPRefineLM(o2, i2, K, dist, rvec, tvec, new cv.TermCriteria(cv.TermCriteria_EPS | cv.TermCriteria_COUNT, 30, 1e-8));
+                o2.delete(); i2.delete();
+            }
+        } else {                    // refinement pass: start from the current pose
+            const Rcur = cv.matFromArray(3, 3, cv.CV_64F, v.R);
+            cv.Rodrigues(Rcur, rvec); Rcur.delete();
+            cv.solvePnPRefineLM(obj, img, K, dist, rvec, tvec, new cv.TermCriteria(cv.TermCriteria_EPS | cv.TermCriteria_COUNT, 30, 1e-8));
+        }
+        if (ok && nIn >= 8) {
+            cv.Rodrigues(rvec, Rm);
+            v.R = Array.from(Rm.data64F); v.t = Array.from(tvec.data64F);
+        }
+        [obj, img, K, dist, rvec, tvec, Rm, inl].forEach(x => x.delete());
+        if (ransac) { v.nCorr = ids.length; v.nPnP = ok ? nIn : 0; }
+        return ok ? nIn : 0;
+    }
+    function triangulateNew(vi) {   // tracks seen by vi and an earlier camera, not yet reconstructed
+        const byPartner = new Map(), Cv = center(views[vi]);
+        kpTrack[vi].forEach(id => {
+            if (id < 0 || tracks[id].X) return;
+            // partner = registered view of this track with the widest baseline to vi
+            let best = -1, bestD = 0;
+            for (const [u] of tracks[id].obs) if (u !== vi && views[u].registered) {
+                const Cu = center(views[u]), d = Math.hypot(Cu[0] - Cv[0], Cu[1] - Cv[1], Cu[2] - Cv[2]);
+                if (d > bestD) { bestD = d; best = u; }
+            }
+            if (best >= 0) { if (!byPartner.has(best)) byPartner.set(best, []); byPartner.get(best).push(id); }
+        });
+        let n = 0;
+        for (const [u, ids] of byPartner) for (const [id, X] of triangulate(vi, u, ids)) { tracks[id].X = X; n++; }
+        return n;
+    }
+
+    // ---------- 7. refinement: resection-intersection (cheap stand-in for bundle adjustment)
+    function refinePoint(tr) {
+        const obs = tr.obs.filter(([vi]) => views[vi].registered && !tr.bad.has(vi));
+        if (obs.length < 2) return;
+        let X = tr.X.slice();
+        for (let it = 0; it < 5; it++) {     // Gauss-Newton on the 3 coordinates of X
+            const H = [0, 0, 0, 0, 0, 0, 0, 0, 0], g = [0, 0, 0];
+            for (const [vi, k] of obs) {
+                const v = views[vi], R = v.R, c = mulMV(R, X);
+                c[0] += v.t[0]; c[1] += v.t[1]; c[2] += v.t[2];
+                if (c[2] <= 1e-9) return;
+                const iz = 1 / c[2];
+                const r = [v.f * c[0] * iz + v.cx - v.kp[2 * k], v.f * c[1] * iz + v.cy - v.kp[2 * k + 1]];
+                const du = [v.f * iz, 0, -v.f * c[0] * iz * iz], dv = [0, v.f * iz, -v.f * c[1] * iz * iz];
+                const Ju = [0, 1, 2].map(q => du[0] * R[q] + du[1] * R[3 + q] + du[2] * R[6 + q]);
+                const Jv = [0, 1, 2].map(q => dv[0] * R[q] + dv[1] * R[3 + q] + dv[2] * R[6 + q]);
+                for (let a = 0; a < 3; a++) {
+                    g[a] += Ju[a] * r[0] + Jv[a] * r[1];
+                    for (let b = 0; b < 3; b++) H[3 * a + b] += Ju[a] * Ju[b] + Jv[a] * Jv[b];
+                }
+            }
+            const dX = solve3(H, g);
+            if (!dX) return;
+            X = [X[0] - dX[0], X[1] - dX[1], X[2] - dX[2]];
+        }
+        tr.X = X;
+    }
+    function solve3(A, b) {   // Cramer's rule for a 3x3 system
+        const det = m => m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+        const D = det(A);
+        if (Math.abs(D) < 1e-12) return null;
+        return [0, 1, 2].map(c => { const M = A.slice(); for (let r = 0; r < 3; r++) M[3 * r + c] = b[r]; return det(M) / D; });
+    }
+    function dropOutliers() {   // remove observations that reproject badly; drop points left with < 2 views
+        for (const tr of tracks) {
+            if (!tr.X) continue;
+            let good = 0;
+            for (const [vi, k] of tr.obs) {
+                if (!views[vi].registered || tr.bad.has(vi)) continue;
+                if (reprojErr(vi, k, tr.X) > REPROJ_MAX) tr.bad.add(vi); else good++;
+            }
+            if (good < 2) tr.X = null;
+        }
+    }
+    function refine(passes) {
+        for (let p = 0; p < passes; p++) {
+            views.forEach((v, vi) => { if (v.registered && vi !== initPair[0]) pnp(vi, false); });  // first camera fixed (gauge)
+            for (const tr of tracks) if (tr.X) refinePoint(tr);
+            dropOutliers();
+        }
+    }
+
+    // ---------- statistics ---------------------------------------------------------------
+    function viewStats() {
+        return views.map((v, vi) => {
+            let s = 0, n = 0;
+            if (v.registered) kpTrack[vi].forEach((id, k) => {
+                const tr = id >= 0 ? tracks[id] : null;
+                if (tr && tr.X && !tr.bad.has(vi)) { s += reprojErr(vi, k, tr.X); n++; }
+            });
+            return { n, err: n ? s / n : NaN };
+        });
+    }
+
+    // ---------- main pipeline ------------------------------------------------------------
+    let featuresKey = '';
+    async function reconstruct(forceFeatures) {
+        $('densify').disabled = true;
+        $('run').disabled = $('rerun').disabled = true;
+        const log = [];
+        try {
+            const t0 = performance.now();
+            const kind = $('detector').value, cross = $('crossCheck').checked;
+            const key = kind + cross + views.map(v => v.name).join();
+            if (forceFeatures || key !== featuresKey) {   // features + matches do not depend on f: cache them
+                for (const v of views) { v.desc && v.desc.delete(); $('status').textContent = `Detecting ${kind.toUpperCase()} features in ${v.name}…`; await tick(); detectFeatures(v, kind); }
+                pairs = {};
+                // for long sequences only neighbouring photos (in capture order) are matched
+                for (const [i, j] of pairList(views.length, current.window, current.loop)) {
+                    $('status').textContent = `Matching ${i + 1} ↔ ${j + 1}…`; await tick();
+                    matchPair(i, j, cross);
+                }
+                buildTracks();
+                featuresKey = key;
+            }
+            log.push(`features (${kind.toUpperCase()}): ` + views.map(v => v.kp.length / 2).join(', '));
+            log.push(`tracks (points seen in ≥ 2 images): ${tracks.length}`);
+
+            // intrinsics guess: f = factor * max(w, h), principal point = image centre
+            const fac = +$('focal').value;
+            for (const v of views) Object.assign(v, { f: fac * Math.max(v.w, v.h), cx: v.w / 2, cy: v.h / 2, registered: false, order: 0, nCorr: 0, nPnP: 0 });
+
+            $('status').textContent = 'Choosing the initial pair…'; await tick();
+            log.push('initial pair candidates:'); initialise(log);
+            log.push(`→ start with views ${initPair[0] + 1} and ${initPair[1] + 1}: ${tracks.filter(t => t.X).length} points`);
+            refine(+$('iters').value > 0 ? 2 : 0);
+
+            let order = 3;
+            while (true) {
+                let best = -1, bestN = 0;
+                views.forEach((v, vi) => { if (!v.registered) { const n = correspondences(vi).ids.length; if (n > bestN) { bestN = n; best = vi; } } });
+                if (best < 0 || bestN < 12) break;
+                $('status').textContent = `Adding view ${best + 1} with solvePnPRansac…`; await tick();
+                const nIn = pnp(best, true);
+                if (nIn < 12) { views[best].failed = true; log.push(`view ${best + 1}: PnP failed (${nIn} inliers of ${bestN})`); break; }
+                views[best].registered = true; views[best].order = order++;
+                const nNew = triangulateNew(best);
+                log.push(`view ${best + 1}: ${bestN} 2D–3D matches, ${nIn} PnP inliers, ${nNew} new points`);
+                refine(Math.min(2, +$('iters').value)); await tick();
+            }
+            $('status').textContent = 'Refining…'; await tick();
+            const before = viewStats();
+            refine(+$('iters').value);
+            const after = viewStats();
+            const nPts = tracks.filter(t => t.X).length;
+            log.push(`refinement (${$('iters').value} passes): mean error ` +
+                after.map((s, i) => `v${i + 1} ${isNaN(before[i].err) ? '–' : before[i].err.toFixed(2)}→${isNaN(s.err) ? '–' : s.err.toFixed(2)}px`).join(', '));
+            log.push(`total: ${nPts} 3D points, ${views.filter(v => v.registered).length}/${views.length} cameras, ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+            $('info').textContent = log.join('\n');
+            renderStats(after);
+            drawPair(); build3D();
+            window.__debug = {
+                views: views.length, registered: views.filter(v => v.registered).length, points: nPts, tracks: tracks.length,
+                initPair: initPair.map(i => i + 1), focalFactor: fac,
+                meanReprojErr: after.map(s => +s.err.toFixed(3)), obsPerView: after.map(s => s.n),
+                features: views.map(v => v.kp.length / 2),
+            };
+            $('status').textContent = `Done: ${nPts} points, ${window.__debug.registered} cameras`;
+            dense = null; document.querySelector('input[name=cloud][value=sparse]').checked = true;
+            document.querySelector('input[name=cloud][value=dense]').disabled = true; $('densify').disabled = false;
+        } catch (e) {
+            console.warn(e);
+            $('status').textContent = 'Failed: ' + (e.message || e);
+            $('info').textContent = log.join('\n');
+            $('stats').innerHTML = '';
+            for (const t of tracks) t.X = null;
+            try { drawPair(); build3D(); } catch (_) { /* nothing to show */ }
+        }
+        $('run').disabled = $('rerun').disabled = false;
+    }
+
+    function renderStats(st) {
+        let h = '<tr><th>view</th><th>keypoints</th><th>order</th><th>2D–3D</th><th>PnP inliers</th><th>observations</th><th>mean reproj. err</th></tr>';
+        views.forEach((v, i) => {
+            const ord = v.order ? (v.order <= 2 ? `init #${v.order}` : `#${v.order}`) : 'not registered';
+            const pnpTxt = v.order > 2 ? `${v.nCorr} / ${v.nPnP}` : '–';
+            h += `<tr><td>${i + 1}. ${v.name}</td><td>${v.kp.length / 2}</td><td>${ord}</td><td colspan="2">${pnpTxt}</td><td>${st[i].n}</td><td>${isNaN(st[i].err) ? '–' : st[i].err.toFixed(2) + ' px'}</td></tr>`;
+        });
+        h += '<tr><th>pair</th><th>ratio-test matches</th><th>F inliers</th><th colspan="4"></th></tr>';
+        for (const k in pairs) { const p = pairs[k]; h += `<tr><td>${p.i + 1} ↔ ${p.j + 1}</td><td>${p.matches.length}</td><td>${p.inl.length}</td><td colspan="4"></td></tr>`; }
+        $('stats').innerHTML = h.replace('<th>2D–3D</th><th>PnP inliers</th>', '<th colspan="2">2D–3D / PnP inliers</th>');
+    }
+
+    // ---------- display: thumbnails + matches + epipolar lines --------------------------
+    function buildStrip() {
+        const s = $('strip'); s.innerHTML = '';
+        ['pairA', 'pairB'].forEach(id => $(id).innerHTML = views.map((v, i) => `<option value="${i}">${i + 1}. ${v.name}</option>`).join(''));
+        $('pairB').value = Math.min(1, views.length - 1);
+        views.forEach((v, i) => {
+            const fig = document.createElement('figure'), c = document.createElement('canvas');
+            c.width = v.w; c.height = v.h; c.getContext('2d').drawImage(v.canvas, 0, 0);
+            const cap = document.createElement('figcaption'); cap.textContent = `${i + 1}. ${v.name}`;
+            fig.append(c, cap); s.append(fig);
+            c.onclick = () => { $('pairB').value = $('pairA').value; $('pairA').value = i; if ($('pairA').value === $('pairB').value) $('pairB').value = (i + 1) % views.length; drawPair(); };
+        });
+        drawPair(true);
+    }
+    const HUES = n => `hsl(${(n * 47) % 360} 90% 55%)`;
+    function drawPair(imagesOnly) {
+        const a = +$('pairA').value, b = +$('pairB').value, A = views[a], B = views[b];
+        if (!A || !B) return;
+        [...$('strip').children].forEach((f, i) => f.classList.toggle('sel', i === a || i === b));
+        const c = $('pairCanvas'), g = c.getContext('2d');
+        c.width = A.w + B.w; c.height = Math.max(A.h, B.h);
+        g.drawImage(A.canvas, 0, 0); g.drawImage(B.canvas, A.w, 0);
+        const p = getPair(a, b);
+        if (imagesOnly || !p || a === b) {
+            $('pairCap').textContent = a === b ? 'Pick two different views.' : imagesOnly || !Object.keys(pairs).length ? 'Run the reconstruction to see matches.'
+                : 'This pair was not matched: for long sequences only photos that are neighbours in capture order are compared.';
+            return;
+        }
+        const swap = a > b;   // pair is stored as (min, max)
+        const ka = m => swap ? m[1] : m[0], kb = m => swap ? m[0] : m[1];
+        const inlSet = new Set(p.inl.map(m => m[0] + ',' + m[1]));
+        g.lineWidth = 1;
+        if ($('showOutliers').checked) {
+            g.strokeStyle = 'rgba(234,67,53,.5)';
+            for (const m of p.matches) if (!inlSet.has(m[0] + ',' + m[1])) line(g, A.kp[2 * ka(m)], A.kp[2 * ka(m) + 1], A.w + B.kp[2 * kb(m)], B.kp[2 * kb(m) + 1]);
+        }
+        g.strokeStyle = 'rgba(52,168,83,.55)';
+        const step = Math.max(1, Math.floor(p.inl.length / 150));
+        p.inl.forEach((m, n) => { if (n % step === 0) line(g, A.kp[2 * ka(m)], A.kp[2 * ka(m) + 1], A.w + B.kp[2 * kb(m)], B.kp[2 * kb(m) + 1]); });
+
+        if ($('showEpi').checked && p.F && p.inl.length) {
+            // pick ~12 inliers spread over the list; draw its epipolar line in the *other* image
+            const pick = []; for (let n = 0; n < 12 && n < p.inl.length; n++) pick.push(p.inl[Math.floor((n + 0.5) * p.inl.length / Math.min(12, p.inl.length))]);
+            const pa = ptsMat(A, pick.map(ka)), pb = ptsMat(B, pick.map(kb));
+            // F maps points of the pair's first image (index i) to lines in the second (index j)
+            const Fm = cv.matFromArray(3, 3, cv.CV_64F, p.F), linesB = new cv.Mat(), linesA = new cv.Mat();
+            cv.computeCorrespondEpilines(pa, swap ? 2 : 1, Fm, linesB);   // lines in B for points of A
+            cv.computeCorrespondEpilines(pb, swap ? 1 : 2, Fm, linesA);   // lines in A for points of B
+            g.lineWidth = 2;
+            pick.forEach((m, n) => {
+                g.strokeStyle = g.fillStyle = HUES(n);
+                epiline(g, linesB.data64F.slice(3 * n, 3 * n + 3), A.w, B.w);
+                epiline(g, linesA.data64F.slice(3 * n, 3 * n + 3), 0, A.w);
+                dot(g, A.kp[2 * ka(m)], A.kp[2 * ka(m) + 1]); dot(g, A.w + B.kp[2 * kb(m)], B.kp[2 * kb(m) + 1]);
+            });
+            [pa, pb, Fm, linesA, linesB].forEach(x => x.delete());
+        }
+        $('pairCap').textContent = `Views ${a + 1} ↔ ${b + 1}: ${p.matches.length} ratio-test matches, ${p.inl.length} fundamental-matrix inliers` +
+            ` (green). Each coloured point lies on the epipolar line of its partner: that is the constraint x₂ᵀ F x₁ = 0.`;
+    }
+    function line(g, x1, y1, x2, y2) { g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); }
+    function dot(g, x, y) { g.beginPath(); g.arc(x, y, 4, 0, 2 * Math.PI); g.fill(); }
+    function epiline(g, [la, lb, lc], x0, w) {   // a x + b y + c = 0 in image coordinates, drawn at offset x0
+        if (Math.abs(lb) < 1e-9) return;
+        line(g, x0, -lc / lb, x0 + w, -(la * w + lc) / lb);
+    }
+
+    // ---------- display: three.js -------------------------------------------------------
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    const scene = new THREE.Scene(), cam3 = new THREE.PerspectiveCamera(50, 16 / 9, 0.001, 1000);
+    const controls = new OrbitControls(cam3, renderer.domElement);
+    controls.enableDamping = true;
+    scene.background = new THREE.Color(0x101114);
+    $('view3d').append(renderer.domElement);
+    function resize3D() {
+        const el = $('view3d'), w = el.clientWidth, h = el.clientHeight;
+        renderer.setPixelRatio(Math.min(2, devicePixelRatio)); renderer.setSize(w, h, false);
+        renderer.domElement.style.width = w + 'px'; renderer.domElement.style.height = h + 'px';
+        cam3.aspect = w / h; cam3.updateProjectionMatrix();
+    }
+    addEventListener('resize', resize3D); resize3D();
+    (function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, cam3); })();
+
+    // OpenCV camera axes: x right, y down, z forward. three.js: y up, camera looks down -z.
+    const cv2three = p => new THREE.Vector3(p[0], -p[1], -p[2]);
+
+    // Orbit shots (drone circling a building, walking round an object): the optical axes of the cameras cross near the
+    // subject. Least-squares point closest to all axes = what the photographer circled; null for forward/parallel motion.
+    function orbitFocus(cams) {   // cams: [{ C: centre, d: viewing direction }] (world, OpenCV axes)
+        if (cams.length < 3) return null;
+        const m = [0, 1, 2].map(a => cams.reduce((s, c) => s + c.d[a], 0)), mn = Math.hypot(...m);
+        const spread = cams.reduce((s, c) => s + Math.acos(Math.min(1, (c.d[0] * m[0] + c.d[1] * m[1] + c.d[2] * m[2]) / mn)), 0) / cams.length;
+        if (spread < 8 * Math.PI / 180) return null;
+        const A = [0, 0, 0, 0, 0, 0, 0, 0, 0], b = [0, 0, 0];
+        for (const { C, d } of cams) for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+            const P = (r === c ? 1 : 0) - d[r] * d[c]; A[3 * r + c] += P; b[r] += P * C[c];
+        }
+        const det = M => M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6]);
+        const D = det(A); if (Math.abs(D) < 1e-9) return null;
+        const P = [0, 1, 2].map(k => det(A.map((x, i) => (i % 3 === k ? b[(i / 3) | 0] : x))) / D);   // Cramer's rule
+        const dist = cams.map(({ C, d }) => (P[0] - C[0]) * d[0] + (P[1] - C[1]) * d[1] + (P[2] - C[2]) * d[2]);
+        if (dist.some(x => x <= 0)) return null;   // subject must be in front of every camera
+        return { P, r: dist.slice().sort((x, y) => x - y)[dist.length >> 1] };
+    }
+    let cloud = null, dense = null;
+    async function runDense() {
+        $('densify').disabled = true;
+        const reg = views.map((v, i) => v.registered ? i : -1).filter(i => i >= 0), pairs = [];
+        for (let k = 0; k < reg.length; k++) for (const d of [1, 2]) if (k + d < reg.length) pairs.push([reg[k], reg[k + d]]);
+        const seeds = (i, j) => {
+            const out = [];
+            for (const t of tracks) { const a = t.obs.find(o => o[0] === i), b = t.obs.find(o => o[0] === j);
+                if (a && b) out.push([views[i].kp[2 * a[1]], views[i].kp[2 * a[1] + 1], views[j].kp[2 * b[1]], views[j].kp[2 * b[1] + 1]]); }
+            return out;
+        };
+        const cams = views.map(v => v.registered ? { canvas: v.canvas, pixels: v.pixels, w: v.w, h: v.h, f: v.f, cx: v.cx, cy: v.cy, R: Array.from(v.R), t: Array.from(v.t) } : null);
+        dense = await densify(cams, pairs, seeds, { onPair: async (k, n) => { $('status').textContent = `Densifying: pair ${k + 1} / ${n}…`; await tick(); } });
+        const st = dense.stats, nSparse = tracks.filter(t => t.X).length;
+        $('denseInfo').textContent = `${nSparse} sparse → ${st.kept} dense points (${st.raw} triangulated pixels from ${pairs.length} pairs, ` +
+            `kept where 2 pairs agree), ${st.method}, ${(st.ms / 1000).toFixed(1)} s`;
+        if (window.__debug) window.__debug.dense = { method: st.method, sparse: nSparse, raw: st.raw, kept: st.kept, ms: Math.round(st.ms) };
+        const r = document.querySelector('input[name=cloud][value=dense]'); r.disabled = false; r.checked = true;
+        $('status').textContent = `Done: ${nSparse} sparse → ${st.kept} dense points`;
+        build3D(); $('densify').disabled = false;
+    }
+    function build3D() {
+        if (cloud) { scene.remove(cloud); cloud.traverse(o => { o.geometry && o.geometry.dispose(); o.material && o.material.dispose(); }); }
+        cloud = new THREE.Group(); scene.add(cloud);
+        const pts = tracks.filter(t => t.X);
+        if (!pts.length) return;
+        // robust centre + size (ignore far-away stragglers that a few bad triangulations produce)
+        // orbit sets: centre on the circled subject and hide far background (valley, sky line) beyond the camera ring
+        const focus = orbitFocus(views.filter(v => v.registered).map(v => ({ C: center(v), d: Array.from(v.R).slice(6, 9) })));
+        const med = focus ? focus.P : [0, 1, 2].map(a => pts.map(t => t.X[a]).sort((x, y) => x - y)[pts.length >> 1]);
+        const dist = pts.map(t => Math.hypot(t.X[0] - med[0], t.X[1] - med[1], t.X[2] - med[2]));
+        const sd = dist.slice().sort((x, y) => x - y);
+        const r90 = focus ? 0.5 * focus.r : sd[Math.floor(sd.length * 0.9)] || 1, cut = focus ? 1.1 * focus.r : 4 * r90;
+        const pos = [], col = [];
+        const showDense = dense && document.querySelector('input[name=cloud]:checked').value === 'dense';
+        if (showDense) {
+            const P = dense.positions;
+            for (let n = 0; n < P.length; n += 3) {
+                if (Math.hypot(P[n] - med[0], P[n + 1] - med[1], P[n + 2] - med[2]) > cut) continue;
+                pos.push(P[n], -P[n + 1], -P[n + 2]); col.push(dense.colors[n], dense.colors[n + 1], dense.colors[n + 2]);
+            }
+        } else pts.forEach((t, n) => { if (dist[n] > cut) return; pos.push(...cv2three(t.X).toArray()); col.push(...t.color.map(c => c / 255)); });
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+        geo.getAttribute('color').colorSpace = THREE.SRGBColorSpace;
+        cloud.add(new THREE.Points(geo, new THREE.PointsMaterial({ size: showDense ? 1.2 * dense.stats.voxel : r90 / (focus ? 25 : 40), vertexColors: true })));
+
+        // camera frustums: apex at C, image corners back-projected to depth s
+        const s = r90 * 0.15;
+        views.forEach((v, vi) => {
+            if (!v.registered) return;
+            const C = center(v), Rt = matT(v.R);
+            const corner = (u, w) => { const d = mulMV(Rt, [(u - v.cx) / v.f * s, (w - v.cy) / v.f * s, s]); return cv2three([C[0] + d[0], C[1] + d[1], C[2] + d[2]]); };
+            const c0 = cv2three(C), q = [corner(0, 0), corner(v.w, 0), corner(v.w, v.h), corner(0, v.h)];
+            const seg = [c0, q[0], c0, q[1], c0, q[2], c0, q[3], q[0], q[1], q[1], q[2], q[2], q[3], q[3], q[0]];
+            const up = corner(v.w / 2, -v.h * 0.25); seg.push(q[0], up, up, q[1]);   // little "roof" marks the image top
+            const color = vi === initPair[0] ? 0x4285f4 : 0xfbbc04;
+            cloud.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(seg), new THREE.LineBasicMaterial({ color })));
+        });
+        // frame both the cloud and the cameras: orbit around the midpoint, viewed from above-right of camera 1
+        const V0 = views[initPair[0]], C0 = cv2three(center(V0)), cloudC = cv2three(med);
+        const target = focus ? cloudC.clone() : C0.clone().lerp(cloudC, 0.5);
+        controls.target.copy(target);
+        const Rt0 = matT(V0.R), upCam = cv2three(mulMV(Rt0, [0, -1, 0])), rightCam = cv2three(mulMV(Rt0, [1, 0, 0]));
+        let dir = C0.clone().sub(target).normalize().multiplyScalar(0.4).addScaledVector(upCam, 0.7).addScaledVector(rightCam, 0.6).normalize();
+        if (focus) {   // orbit: look down on the subject from above the ring of cameras (mean camera "up")
+            const upMean = new THREE.Vector3();
+            views.filter(v => v.registered).forEach(v => upMean.add(cv2three(mulMV(matT(v.R), [0, -1, 0]))));
+            dir = upMean.normalize().multiplyScalar(0.8).add(C0.clone().sub(target).normalize()).normalize();
+        }
+        cam3.position.copy(target).addScaledVector(dir, focus ? 2.6 * focus.r : 1.7 * Math.max(r90, C0.distanceTo(cloudC)));
+        cam3.near = r90 / 1000; cam3.far = r90 * 100; cam3.updateProjectionMatrix();
+        controls.update();
+    }
+
+    // ---------- UI wiring ----------------------------------------------------------------
+    function pairList(n, window, loop) {   // all pairs, or only those at most `window` apart in capture order
+        const out = [];
+        for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+            const d = loop ? Math.min(j - i, n - (j - i)) : j - i;
+            if (!window || d <= window) out.push([i, j]);
+        }
+        return out;
+    }
+    async function loadSample(id) {
+        const set = DATASETS.find(d => d.id === id);
+        $('status').textContent = 'Loading images…';
+        const ims = await Promise.all(set.files.map(f => loadImage(set.dir + f)));
+        current = set;
+        $('focal').value = set.focal; updFocal();
+        $('focalNote').textContent = 'initial f: ' + set.focalNote;
+        $('credit').innerHTML = set.credit;
+        await setImages(ims.map((im, i) => ({ name: set.files[i], canvas: toCanvas(im, 4000) })));
+    }
+    const updFocal = () => { $('focalTxt').textContent = (+$('focal').value).toFixed(2) + ' × max(w,h)'; };
+    $('focal').oninput = updFocal;
+    $('sample').innerHTML = DATASETS.map(d => `<option value="${d.id}">${d.title}</option>`).join('');
+    $('allCredits').innerHTML = DATASETS.map(d => `<p><b>${d.title}</b>: ${d.credit}</p>`).join('');
+    $('run').onclick = () => reconstruct(false);
+    $('rerun').onclick = () => reconstruct(false);
+    $('densify').onclick = () => runDense().catch(e => { console.warn(e); $('status').textContent = 'Densify failed: ' + (e.message || e); });
+    document.querySelectorAll('input[name=cloud]').forEach(r => r.onchange = build3D);
+    $('sample').onchange = async () => { await loadSample($('sample').value); reconstruct(false); };
+    $('detector').onchange = $('crossCheck').onchange = () => reconstruct(true);
+    ['pairA', 'pairB', 'showOutliers', 'showEpi'].forEach(id => $(id).onchange = () => drawPair());
+    $('files').onchange = async e => {
+        const files = [...e.target.files].slice(0, 10);
+        if (files.length < 2) { $('status').textContent = 'Please choose 2–10 photos of the same scene'; return; }
+        current = { window: files.length > 6 ? 3 : 0, loop: false };
+        $('credit').textContent = 'Your own photos (processed only in this browser).'; $('focalNote').textContent = 'initial f: a guess';
+        const list = [];
+        for (const f of files) { const url = URL.createObjectURL(f); list.push({ name: f.name, canvas: toCanvas(await loadImage(url), MAX_SIDE) }); URL.revokeObjectURL(url); }
+        await setImages(list);
+        reconstruct(true);
+    };
+
+    window.cv = await window.cv;   // the custom build exports a Promise
+    $('status').textContent = 'OpenCV.js is ready';
+    $('run').disabled = $('rerun').disabled = false;
+    await loadSample(DATASETS[0].id);
+    window.sfm = { reconstruct, loadSample, drawPair, get views() { return views; }, get tracks() { return tracks; }, cam3, controls, center };   // for console testing
+    reconstruct(false);
+    </script>
+</body>
+</html>

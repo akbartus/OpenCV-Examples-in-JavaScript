@@ -1,44 +1,85 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
-    <title>Example of Reading a QR Code in OpenCV.js</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QR code reading · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 360px; }
+        .row figure img, .row figure canvas { width: 100%; }
+    </style>
 </head>
 
 <body>
-    <canvas id="result" width="440" height="275"></canvas>
-    <script type="text/javascript">
-        let displayVid;
-        let opencvjs = document.createElement("script");
-        opencvjs.setAttribute("src", "https://docs.opencv.org/4.6.0/opencv.js");
-        opencvjs.onload = function () {
-            cv['onRuntimeInitialized'] = () => {
-                onOpenCvReady();
-            };
+    <h1>QR code reading</h1>
+    <p class="lead"><code>cv.QRCodeDetector</code> locates the three finder squares of a QR code, warps the code to a
+        square and decodes it. The green outline shows the detected corners.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <label>Your image <input type="file" id="file" accept="image/*"></label>
+    </div>
+    <div class="row">
+        <figure><img id="imageSrc" src="code.png" alt="QR code"><figcaption>Input</figcaption></figure>
+        <figure><canvas id="result"></canvas><figcaption>Detected code</figcaption></figure>
+    </div>
+    <pre id="info"></pre>
+
+    <script>
+        const $ = id => document.getElementById(id);
+        // cv.imread(<img>) uses the *displayed* size of the image (CSS may shrink it), so read the
+        // image at its natural size through an off-screen canvas instead.
+        function imreadNatural(im) {
+            const c = document.createElement('canvas');
+            c.width = im.naturalWidth; c.height = im.naturalHeight;
+            c.getContext('2d').drawImage(im, 0, 0);
+            return cv.imread(c);
         }
-        document.body.appendChild(opencvjs);
-
-
-        function onOpenCvReady() {
-            let img = document.createElement("img");
-            img.src = "code.png";
-            img.onload = function () {
-                let cvImg = cv.imread(img);
-                let qcd = new cv.QRCodeDetector();
-
-                let qrCode = new cv.Mat();
-                let points = new cv.Mat();
-                let straightQrCode = new cv.Mat();
-
-                let retval = qcd.detectAndDecode(cvImg);
-                console.log(retval);
-
-                cv.putText(cvImg, retval, new cv.Point(10, 20), cv.FONT_HERSHEY_SIMPLEX, 0.8, new cv.Scalar(0, 255, 0, 255), 1, cv.LINE_AA);
-
-                cv.imshow('result', cvImg);
-            };
+        // resolves when every <img> on the page has finished loading
+        const imagesLoaded = () => Promise.all([...document.images].map(im => im.complete ? 0 : new Promise(r => im.onload = im.onerror = r)));
+        // detectAndDecode finds the QR code's corners (finder patterns), rectifies it and decodes the bits.
+        let qcd, rgb, points, straight;
+        function readQr(src) {
+            if (!qcd) { qcd = new cv.QRCodeDetector(); rgb = new cv.Mat(); points = new cv.Mat(); straight = new cv.Mat(); }
+            cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB);
+            const text = qcd.detectAndDecode(rgb, points, straight);
+            // points: 4 corners (1x4 CV_32FC2) when a code was found
+            if (points.rows * points.cols >= 4) {
+                const p = points.data32F;
+                for (let i = 0; i < 4; i++) {
+                    const j = (i + 1) % 4;
+                    cv.line(src, new cv.Point(p[2 * i], p[2 * i + 1]), new cv.Point(p[2 * j], p[2 * j + 1]), text ? [52, 168, 83, 255] : [251, 188, 4, 255], 3);
+                }
+            }
+            return { text, found: points.rows * points.cols >= 4 };
         }
+
+        function run() {
+            const src = imreadNatural($('imageSrc'));
+            const { text, found } = readQr(src);
+            cv.imshow('result', src);
+            src.delete();
+            $('info').textContent = text ? 'Decoded: ' + text : (found ? 'Code found but could not be decoded.' : 'No QR code found.');
+            window.__debug = { text, found };
+        }
+
+        window.Module = {
+            async onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                await imagesLoaded();
+                run();
+            }
+        };
+        $('file').onchange = e => {
+            const f = e.target.files[0]; if (!f) return;
+            $('imageSrc').onload = () => window.cv && cv.Mat && run();
+            $('imageSrc').src = URL.createObjectURL(f);
+        };
     </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
 
 </html>

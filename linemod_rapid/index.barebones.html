@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html>
+<!-- Detect with LINEMOD, track with RAPID: minimal version. Needs ../assets/video/box.mp4, ../image_tracking/box_top.jpg and the custom build
+     ../rapid_3d_tracking/opencv_rapid.js (LinemodJS = contrib rgbd LINEMOD wrapper, and contrib rapid). -->
+<head>
+<meta charset="utf-8">
+<title>LINEMOD + RAPID (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 24px; color: #202124; }
+    .controls { display: flex; align-items: center; gap: 16px; margin-bottom: 12px; }
+    button { padding: 8px 20px; border: 0; border-radius: 18px; background: #1a73e8; color: #fff; cursor: pointer; }
+    button:disabled { background: #dadce0; cursor: default; }
+    canvas { max-width: 100%; border-radius: 8px; }
+    video { display: none; }
+</style>
+</head>
+<body>
+<div class="controls"><button id="play" disabled>Play</button><span id="msg">Loading OpenCV.js…</span></div>
+<canvas id="out" width="640" height="480"></canvas>
+<video id="video" src="../assets/video/box.mp4" muted playsinline></video>
+
+<script src="../rapid_3d_tracking/opencv_rapid.js"></script>
+<script>
+const W = 640, H = 480, F = 650;                 // the sample video's size and focal length (px)
+// The cookie box of the sample (box.ply, cm): 8 corners and 12 triangles wound outwards (RAPID culls back faces).
+const VERTS = [[0, 0, 0], [0, 25.8, 0], [18.9, 0, 0], [18.9, 25.8, 0], [0, 0, 7.5], [0, 25.8, 7.5], [18.9, 0, 7.5], [18.9, 25.8, 7.5]];
+const TRIS = [[5, 1, 0], [5, 0, 4], [4, 0, 2], [4, 2, 6], [7, 5, 4], [7, 4, 6], [3, 2, 1], [1, 2, 0], [5, 7, 1], [7, 3, 1], [7, 6, 3], [6, 2, 3]];
+const CENTRE = [9.45, 12.9, 3.75];
+const video = document.getElementById('video'), msg = document.getElementById('msg');
+let K, dist, pts3d, tris, rvec, tvec, proj, lm, refiner, tracker, frame, bgr, templates = [];
+let c2, c3, bundle, locs, cols, resp, gray, lidRef;   // reused by goodEdges() and lidScore()
+let tracking = false, bad = 0;
+
+// small 3x3 helpers (row-major arrays)
+const mul = (A, B) => A.map((_, k) => { const i = k / 3 | 0, j = k % 3; return A[3 * i] * B[j] + A[3 * i + 1] * B[3 + j] + A[3 * i + 2] * B[6 + j]; });
+const mulv = (R, v) => [0, 1, 2].map(i => R[3 * i] * v[0] + R[3 * i + 1] * v[1] + R[3 * i + 2] * v[2]);
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = v => { const n = Math.hypot(...v); return v.map(x => x / n); };
+function setPose(R, t) { const m = cv.matFromArray(3, 3, cv.CV_64F, R); cv.Rodrigues(m, rvec); m.delete(); tvec.data64F.set(t); }
+
+// A camera looking at the box centre from `elev` degrees off the lid's normal (the lid is the z = 0 face),
+// at azimuth `az` around it, from Z cm away, with the lid towards the top of the image. Returns R, t (box -> camera).
+function viewPose(elev, az, Z) {
+    const e = elev * Math.PI / 180, a = az * Math.PI / 180, n = [0, 0, -1];
+    const zc = unit([-Math.sin(e) * Math.cos(a), -Math.sin(e) * Math.sin(a), Math.cos(e)]);   // forward axis
+    const xc = unit(cross(zc, n)), yc = cross(zc, xc);
+    const R = [...xc, ...yc, ...zc], c = mulv(R, CENTRE);
+    return { R, t: [-c[0], -c[1], Z - c[2]] };
+}
+
+// 1. "Render" a template: project the box with cv.projectPoints and fill its triangles far to near
+//    (lid light, sides darker) into `img`, and the silhouette into `mask`.
+function renderBox(R, t, img, mask) {
+    setPose(R, t);
+    cv.projectPoints(pts3d, rvec, tvec, K, dist, proj);
+    const depth = VERTS.map(v => mulv(R, v)[2] + t[2]);
+    img.setTo(new cv.Scalar(0, 0, 0)); mask.setTo(new cv.Scalar(0));
+    const order = TRIS.map((tri, i) => i).sort((i, j) => TRIS[j].reduce((s, v) => s + depth[v], 0) - TRIS[i].reduce((s, v) => s + depth[v], 0));
+    for (const i of order) {
+        const tri = TRIS[i], lid = tri.every(v => VERTS[v][2] === 0);
+        const poly = cv.matFromArray(3, 1, cv.CV_32SC2, tri.flatMap(v => [Math.round(proj.data32F[2 * v]), Math.round(proj.data32F[2 * v + 1])]));
+        cv.fillConvexPoly(img, poly, lid ? new cv.Scalar(235, 200, 90) : new cv.Scalar(160, 110, 20));
+        cv.fillConvexPoly(mask, poly, new cv.Scalar(255));
+        poly.delete();
+    }
+}
+
+// 2. Templates: 2 distances x 3 elevations x 12 azimuths = 72 views, each with its known pose
+function buildTemplates() {
+    lm = new cv.LinemodJS(10, 63, 55, 5, 8);        // colour gradients, 63 features, pyramid steps T = 5, 8
+    const img = new cv.Mat(H, W, cv.CV_8UC3), mask = new cv.Mat(H, W, cv.CV_8UC1);
+    for (const Z of [56, 70]) for (const elev of [35, 50, 65]) for (let az = 0; az < 360; az += 30) {
+        const p = viewPose(elev, az, Z);
+        renderBox(p.R, p.t, img, mask);
+        const id = lm.addTemplate(img, mask, 'box');                    // -1 if too few gradient features
+        if (id < 0) continue;
+        const info = lm.getTemplateInfo('box', id);                     // [bbX, bbY, bbW, bbH, ...] in the render
+        templates[id] = { ...p, bbX: info.data32F[0], bbY: info.data32F[1] };
+        info.delete();
+    }
+    img.delete(); mask.delete();
+}
+
+// 3. A match at (x, y) = the template's view, shifted in the image: rotate its pose so that the box centre
+//    (rendered on the principal point) moves onto the viewing ray through the shifted centre.
+function coarsePose(x, y, id) {
+    const T = templates[id], ray = unit([(x - T.bbX) / F, (y - T.bbY) / F, 1]);
+    const axis = cross([0, 0, 1], ray), ang = Math.acos(ray[2]);
+    const r = cv.matFromArray(3, 1, cv.CV_64F, Math.hypot(...axis) < 1e-9 ? [0, 0, 0] : unit(axis).map(v => v * ang));
+    const Rm = new cv.Mat(); cv.Rodrigues(r, Rm); const Rr = Array.from(Rm.data64F); r.delete(); Rm.delete();
+    return { R: mul(Rr, T.R), t: mulv(Rr, T.t) };
+}
+// RAPID step: returns the share of control points that found an edge. In this build a failed internal check
+// (e.g. the outline left the image) throws instead of returning, so check the pose first and catch the rest.
+function compute(t, searchLen) {
+    cv.projectPoints(pts3d, rvec, tvec, K, dist, proj);
+    let inside = 0;
+    for (let i = 0; i < 8; i++) { const x = proj.data32F[2 * i], y = proj.data32F[2 * i + 1]; if (x > 1 && x < W - 2 && y > 1 && y < H - 2) inside++; }
+    if (inside < 2 || tvec.data64F[2] < 10) return 0;
+    try { return t.compute(bgr, 64, searchLen, K, rvec, tvec); } catch (e) { return 0; }
+}
+
+// Is the pose right? Look along the outline's normals (what RAPID does) and require a strong edge close to the
+// outline on at least 75 % of the 64 search lines, with an RMS distance under 12 px. The printed box has edges
+// everywhere, so also reject poses outside the distances the templates cover (the full page instead compares
+// a textured rendering with the frame).
+function goodEdges() {
+    if (tvec.data64F[2] < 45 || tvec.data64F[2] > 90) return false;
+    try {
+        cv.rapid_extractControlPoints(64, 20, pts3d, rvec, tvec, K, new cv.Size(W, H), tris, c2, c3);
+        if (c2.rows < 3) return false;
+        cv.rapid_extractLineBundle(20, c2, bgr, bundle, locs);
+        cv.rapid_findCorrespondencies(bundle, cols, resp);
+    } catch (e) { return false; }
+    let n = 0, ss = 0;
+    for (let i = 0; i < cols.rows; i++) if (resp.data[i] > 20) { n++; ss += (cols.data32S[i] - 20) ** 2; }
+    return n >= 0.75 * 64 && Math.sqrt(ss / Math.max(1, n)) < 12;
+}
+
+// The silhouette of a box looks the same turned by 180° about the lid's normal: only the print tells the two
+// apart. Warp the frame's lid into a rectangle and correlate it with the photo of the lid.
+function lidScore(R, t) {
+    setPose(R, t); cv.projectPoints(pts3d, rvec, tvec, K, dist, proj);
+    const P = i => [proj.data32F[2 * i], proj.data32F[2 * i + 1]];
+    const src = cv.matFromArray(4, 1, cv.CV_32FC2, [...P(2), ...P(3), ...P(1), ...P(0)]);   // lid corners
+    const dst = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, 129, 0, 129, 95, 0, 95]);
+    const M = cv.getPerspectiveTransform(src, dst), lid = new cv.Mat(), r = new cv.Mat();
+    cv.warpPerspective(gray, lid, M, new cv.Size(129, 95));
+    cv.matchTemplate(lid, lidRef, r, cv.TM_CCOEFF_NORMED);
+    const score = r.data32F[0];
+    [src, dst, M, lid, r].forEach(m => m.delete());
+    return score;
+}
+function halfTurn(R, t) {   // the same box turned by 180° about the lid's normal through its centre
+    const R2 = mul(R, [-1, 0, 0, 0, -1, 0, 0, 0, 1]), a = mulv(R, CENTRE), b = mulv(R2, CENTRE);
+    return { R: R2, t: t.map((v, i) => v + a[i] - b[i]) };
+}
+
+// 4. Detection: LINEMOD's best matches -> coarse poses -> refine each with RAPID -> keep the best supported one
+function detect() {
+    const m = lm.match(bgr, 80, 5);                  // rows: [x, y, similarity %, templateId, classIndex]
+    let best = null;
+    for (let i = 0; i < m.rows; i++) {
+        const [x, y, , id] = m.data32F.slice(5 * i, 5 * i + 4), c = coarsePose(x, y, id);
+        setPose(c.R, c.t);
+        refiner.clearState();
+        let score = compute(refiner, 30);                              // wide search first, then normal
+        if (score > 0) score = compute(refiner, 20);
+        if (!(score > 0 && goodEdges())) continue;
+        const Rm = new cv.Mat(); cv.Rodrigues(rvec, Rm);
+        let pose = { R: Array.from(Rm.data64F), t: Array.from(tvec.data64F) }; Rm.delete();
+        let look = lidScore(pose.R, pose.t);
+        const turned = halfTurn(pose.R, pose.t), look2 = lidScore(turned.R, turned.t);
+        if (look2 > look) { pose = turned; look = look2; }
+        if (look > 0.2 && (!best || look > best.look)) best = { look, ...pose };
+    }
+    m.delete();
+    if (!best) return false;
+    setPose(best.R, best.t);
+    tracker.clearState();
+    return true;
+}
+
+// 5. Per frame: track with OLS while it finds the outline; after 3 poor frames go back to detection
+function processFrame() {
+    const ctx = document.getElementById('out').getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(video, 0, 0, W, H);
+    frame.data.set(ctx.getImageData(0, 0, W, H).data);
+    cv.cvtColor(frame, bgr, cv.COLOR_RGBA2BGR);                          // the trackers expect BGR
+    cv.cvtColor(bgr, gray, cv.COLOR_BGR2GRAY);
+    cv.GaussianBlur(bgr, bgr, new cv.Size(5, 5), 0);                     // hide fine print that RAPID would take for edges
+    if (tracking) {
+        const ok = compute(tracker, 20) > 0 && goodEdges();
+        bad = ok ? 0 : bad + 1;
+        if (bad > 3) tracking = false;
+    }
+    if (!tracking) { tracking = detect(); bad = 0; }
+    if (tracking) {
+        cv.projectPoints(pts3d, rvec, tvec, K, dist, proj);
+        cv.rapid_drawWireframe(frame, proj, tris, new cv.Scalar(255, 214, 0, 255), cv.LINE_AA, true);
+    }
+    cv.imshow('out', frame);
+    msg.textContent = tracking ? 'tracking' : 'searching with LINEMOD';
+    if (!video.paused && !video.ended) requestAnimationFrame(processFrame);
+}
+
+(async () => {
+    cv = await cv;   // the custom build exports a Promise: wait for the WASM runtime
+    K = cv.matFromArray(3, 3, cv.CV_64F, [F, 0, (W - 1) / 2, 0, F, (H - 1) / 2, 0, 0, 1]);
+    dist = cv.Mat.zeros(5, 1, cv.CV_64F);
+    pts3d = cv.matFromArray(8, 1, cv.CV_32FC3, VERTS.flat());
+    tris = cv.matFromArray(12, 1, cv.CV_32SC3, TRIS.flat());
+    rvec = new cv.Mat(3, 1, cv.CV_64F); tvec = new cv.Mat(3, 1, cv.CV_64F); proj = new cv.Mat();
+    frame = new cv.Mat(H, W, cv.CV_8UC4); bgr = new cv.Mat();
+    [c2, c3, bundle, locs, cols, resp, gray] = [1, 2, 3, 4, 5, 6, 7].map(() => new cv.Mat());
+    const photo = new Image(); await new Promise(r => { photo.onload = r; photo.src = '../image_tracking/box_top.jpg'; });
+    const rgba = cv.imread(photo); lidRef = new cv.Mat();
+    cv.cvtColor(rgba, rgba, cv.COLOR_RGBA2GRAY); cv.resize(rgba, lidRef, new cv.Size(129, 95), 0, 0, cv.INTER_AREA); rgba.delete();
+    refiner = new cv.rapid_Rapid(pts3d, tris);                           // C++ create() factories are constructors
+    tracker = new cv.rapid_OLSTracker(pts3d, tris, 16, 20);
+    buildTemplates();
+    msg.textContent = `${lm.numTemplates()} templates ready`;
+    const play = document.getElementById('play');
+    play.disabled = false;
+    // (webcam instead: video.srcObject = await navigator.mediaDevices.getUserMedia({ video: true }) and set F to your camera's focal length)
+    play.onclick = () => {
+        if (video.paused || video.ended) { video.play(); play.textContent = 'Stop'; requestAnimationFrame(processFrame); }
+        else { video.pause(); play.textContent = 'Play'; }
+    };
+    video.onended = () => play.textContent = 'Play';
+})();
+</script>
+</body>
+</html>

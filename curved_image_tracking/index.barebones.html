@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html>
+<!-- Curved image tracking, minimal version: a label wrapped around a can. Needs cylinder_label.mp4 and
+     label_proverbs.jpg (this folder). The full page adds top-up points, re-anchoring, a Kalman filter, the unwrapped
+     view, ground-truth errors, AR content and camera mode. -->
+<head><meta charset="utf-8"><title>Curved image tracking (barebones)</title>
+<style>canvas { max-width: 100%; }</style></head>
+<body>
+<button id="play" disabled>Play</button> <span id="info">loading…</span><br>
+<canvas id="out" width="640" height="480"></canvas>
+<video id="video" src="cylinder_label.mp4" muted playsinline loop style="display:none"></video>
+
+<script>
+const VIDEO = document.getElementById('video'), W = 640, H = 480, f = 554.26;   // the clip's camera: 60 degree FOV
+// The can (cm): radius 3.3, label 14 x 8 cm (= 1120 x 640 px) wrapped around it, can top / bottom at y = -6 / +6.
+// Label point (u, v) in cm -> theta = (u - 7) / r, 3D point (r sin theta, v - 4, -r cos theta); y runs down the axis.
+const R = 3.3, LW = 14, LH = 8, TOP = -6, BOTTOM = 6;
+const surf = (th, y) => [R * Math.sin(th), y, -R * Math.cos(th)];
+let orb, matcher, modelDesc, model3d = [], modelTh = [], src, gray, prevGray, K, dist, rvec, tvec;
+let pts2d = [], pts3d = [], ptsTh = [];          // the tracked points: image position, 3D point, angle on the can
+
+var Module = { onRuntimeInitialized: async () => {
+    orb = new cv.ORB(1500); matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
+    src = new cv.Mat(H, W, cv.CV_8UC4); gray = new cv.Mat(); prevGray = new cv.Mat();
+    K = cv.matFromArray(3, 3, cv.CV_64F, [f, 0, (W - 1) / 2, 0, f, (H - 1) / 2, 0, 0, 1]);
+    dist = new cv.Mat(); rvec = new cv.Mat(); tvec = new cv.Mat();
+    // 1. Model registration: ORB does not match a strongly curved picture, so wrap the label in software first.
+    //    cv.remap renders the can seen from 7 directions and from about 40 degrees above (vertical squeeze SQ;
+    //    orthographic, 40 px per cm); every keypoint found in a view is mapped back to its angle theta and 3D point.
+    const img = new Image(); await new Promise(ok => { img.onload = ok; img.src = 'label_proverbs.jpg'; });
+    const rgba = cv.imread(img), g = new cv.Mat(), small = new cv.Mat();
+    cv.cvtColor(rgba, g, cv.COLOR_RGBA2GRAY);
+    cv.resize(g, small, new cv.Size(560, 320), 0, 0, cv.INTER_AREA);                // 40 px per cm
+    const s = 40, SQ = 0.75, vh = Math.round(320 * SQ), vw = Math.round(2 * R * Math.sin(1.2) * s), descs = new cv.MatVector(), none = new cv.Mat(), viewOrb = new cv.ORB(300);
+    for (let az = -120; az <= 120; az += 40) {
+        const map = new cv.Mat(vh, vw, cv.CV_32FC2), view = new cv.Mat();
+        for (let y = 0; y < vh; y++) for (let x = 0; x < vw; x++) {
+            const th = az * Math.PI / 180 + Math.asin((x - (vw - 1) / 2) / s / R), u = (th * R + LW / 2) * s;
+            map.data32F[2 * (y * vw + x)] = u >= 0 && u < 560 ? u : -10; map.data32F[2 * (y * vw + x) + 1] = y / SQ;
+        }
+        cv.remap(small, view, map, new cv.Mat(), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(110));
+        const kps = new cv.KeyPointVector(), desc = new cv.Mat(), keep = [];
+        viewOrb.detectAndCompute(view, none, kps, desc);
+        for (let i = 0; i < kps.size(); i++) {
+            const p = kps.get(i).pt, th = az * Math.PI / 180 + Math.asin((p.x - (vw - 1) / 2) / s / R), u = th * R + LW / 2, v = p.y / SQ / s;
+            if (u < 0.1 || u > LW - 0.1 || v < 0.1 || v > LH - 0.1) continue;          // off the label
+            keep.push(i); model3d.push(surf(th, v - LH / 2)); modelTh.push(th);
+        }
+        const sel = new cv.Mat(keep.length, 32, cv.CV_8U);
+        keep.forEach((r, j) => sel.data.set(desc.data.subarray(32 * r, 32 * r + 32), 32 * j));
+        if (keep.length) descs.push_back(sel);
+        [map, view, kps, desc, sel].forEach(m => m.delete());
+    }
+    modelDesc = new cv.Mat(); cv.vconcat(descs, modelDesc);
+    [rgba, g, small, descs, none, viewOrb].forEach(m => m.delete());
+    document.getElementById('play').disabled = false; document.getElementById('info').textContent = `ready, ${model3d.length} model points`;
+} };
+
+// does the can surface at angle th face the camera? (outward normal (sin th, 0, -cos th) . (camera - point) > 0)
+function facing(th, y) {
+    const Rm = new cv.Mat(); cv.Rodrigues(rvec, Rm); const r = Rm.data64F, t = tvec.data64F;
+    const C = [0, 1, 2].map(k => -(r[k] * t[0] + r[3 + k] * t[1] + r[6 + k] * t[2]));    // camera centre = -R^T t
+    Rm.delete();
+    return Math.sin(th) * C[0] - Math.cos(th) * C[2] - R > 0;
+}
+
+// 2. Detection: ORB in the frame, match to the model (ratio test), pose from the 3D-2D matches with RANSAC
+function detect() {
+    const kps = new cv.KeyPointVector(), desc = new cv.Mat(), none = new cv.Mat(), knn = new cv.DMatchVectorVector();
+    orb.detectAndCompute(gray, none, kps, desc);
+    const obj = [], img = [], ths = [];
+    if (desc.rows) matcher.knnMatch(desc, modelDesc, knn, 2);
+    for (let i = 0; i < knn.size(); i++) {
+        const m = knn.get(i);
+        if (m.size() === 2 && m.get(0).distance < 0.8 * m.get(1).distance) {
+            const p = kps.get(m.get(0).queryIdx).pt;
+            obj.push(model3d[m.get(0).trainIdx]); ths.push(modelTh[m.get(0).trainIdx]); img.push(p.x, p.y);
+        }
+        m.delete();
+    }
+    [kps, desc, none, knn].forEach(m => m.delete());
+    pts2d = []; pts3d = []; ptsTh = [];
+    if (obj.length < 15) return false;
+    const O = cv.matFromArray(obj.length, 1, cv.CV_64FC3, obj.flat()), I = cv.matFromArray(obj.length, 1, cv.CV_64FC2, img), inl = new cv.Mat();
+    const ok = cv.solvePnPRansac(O, I, K, dist, rvec, tvec, false, 300, 6, 0.99, inl, cv.SOLVEPNP_AP3P);
+    if (ok && inl.rows >= 15)                  // keep the inliers that lie on the side of the can facing the camera
+        for (const i of inl.data32S) if (facing(ths[i], obj[i][1])) { pts2d.push(img[2 * i], img[2 * i + 1]); pts3d.push(obj[i]); ptsTh.push(ths[i]); }
+    [O, I, inl].forEach(m => m.delete());
+    return pts3d.length >= 15;
+}
+
+// 3. Tracking: Lucas-Kanade optical flow, then solvePnP from the last pose; drop outliers and points turning away
+function track() {
+    const p0 = cv.matFromArray(pts3d.length, 1, cv.CV_32FC2, pts2d), p1 = new cv.Mat(), st = new cv.Mat(), err = new cv.Mat();
+    cv.calcOpticalFlowPyrLK(prevGray, gray, p0, p1, st, err, new cv.Size(21, 21), 3);
+    const keep = i => st.data[i] === 1;
+    pts2d = pts2d.map((v, k) => p1.data32F[k]).filter((v, k) => keep(k >> 1));
+    pts3d = pts3d.filter((v, i) => keep(i)); ptsTh = ptsTh.filter((v, i) => keep(i));
+    [p0, p1, st, err].forEach(m => m.delete());
+    if (pts3d.length < 15) return false;
+    const O = cv.matFromArray(pts3d.length, 1, cv.CV_64FC3, pts3d.flat()), I = cv.matFromArray(pts3d.length, 1, cv.CV_64FC2, pts2d), inl = new cv.Mat();
+    cv.solvePnPRansac(O, I, K, dist, rvec, tvec, true, 100, 3, 0.99, inl, cv.SOLVEPNP_ITERATIVE);
+    const ok = new Set(Array.from(inl.data32S).filter(i => facing(ptsTh[i], pts3d[i][1])));
+    pts2d = pts2d.filter((v, k) => ok.has(k >> 1)); pts3d = pts3d.filter((v, i) => ok.has(i)); ptsTh = ptsTh.filter((v, i) => ok.has(i));
+    [O, I, inl].forEach(m => m.delete());
+    return pts3d.length >= 15;
+}
+
+// 4. Draw 3D polylines with cv.projectPoints; only the segments on the side facing the camera
+function drawCurve(pts, color, width) {          // pts = [[theta, y], ...]
+    const P = cv.matFromArray(pts.length, 1, cv.CV_64FC3, pts.flatMap(([th, y]) => surf(th, y))), p = new cv.Mat();
+    cv.projectPoints(P, rvec, tvec, K, dist, p);
+    const d = p.data64F;
+    for (let i = 1; i < pts.length; i++)
+        if (facing(...pts[i]) && facing(...pts[i - 1])) cv.line(src, new cv.Point(d[2 * i - 2], d[2 * i - 1]), new cv.Point(d[2 * i], d[2 * i + 1]), color, width);
+    P.delete(); p.delete();
+}
+const arc = (a, b, y, n = 48) => Array.from({ length: n + 1 }, (_, k) => [a + (b - a) * k / n, y]);
+function drawOverlay() {
+    const A = LW / 2 / R;                                     // the label spans -A..A around the can
+    for (const y of [TOP, BOTTOM]) drawCurve(arc(-Math.PI, Math.PI, y, 72), [130, 200, 255, 255], 1);
+    for (let k = 0; k < 12; k++) drawCurve([[k * Math.PI / 6, TOP], [k * Math.PI / 6, BOTTOM]], [130, 200, 255, 255], 1);
+    drawCurve([...arc(-A, A, -LH / 2), ...arc(-LH / 2, LH / 2, 0, 8).map(([y]) => [A, y]),
+               ...arc(A, -A, LH / 2), ...arc(LH / 2, -LH / 2, 0, 8).map(([y]) => [-A, y])], [0, 230, 118, 255], 3);
+    for (let i = 0; i < pts2d.length; i += 2) cv.circle(src, new cv.Point(pts2d[i], pts2d[i + 1]), 2, [255, 214, 0, 255], -1);
+    drawBox();
+}
+// 5. AR content: a box sticking out of the label centre, in the can's own coordinates (cm); blue = its outer face
+function drawBox() {
+    if (!facing(0, 0)) return;                                // the label centre is turned away: the can hides the box
+    const a = 0.1 * LW, zi = -0.97 * R, zo = -R - 2 * a;
+    const V = [[-a, -a, zi], [a, -a, zi], [a, a, zi], [-a, a, zi], [-a, -a, zo], [a, -a, zo], [a, a, zo], [-a, a, zo]];
+    const P = cv.matFromArray(8, 1, cv.CV_64FC3, V.flat()), p = new cv.Mat();
+    cv.projectPoints(P, rvec, tvec, K, dist, p);
+    const d = p.data64F, pt = i => new cv.Point(d[2 * i], d[2 * i + 1]);
+    const edges = [[0, 1, 0], [1, 2, 0], [2, 3, 0], [3, 0, 0], [4, 5, 1], [5, 6, 1], [6, 7, 1], [7, 4, 1], [0, 4, 0], [1, 5, 0], [2, 6, 0], [3, 7, 0]];
+    for (const [i, j, outer] of edges) cv.line(src, pt(i), pt(j), outer ? [41, 121, 255, 255] : [255, 171, 64, 255], 3);
+    P.delete(); p.delete();
+}
+
+const grabCanvas = document.createElement('canvas'); grabCanvas.width = W; grabCanvas.height = H;
+const ctx = grabCanvas.getContext('2d', { willReadFrequently: true });
+let tracking = false;
+function processFrame() {
+    ctx.drawImage(VIDEO, 0, 0, W, H); src.data.set(ctx.getImageData(0, 0, W, H).data);
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    tracking = (tracking && track()) || detect();
+    if (tracking) drawOverlay();
+    cv.imshow('out', src);
+    gray.copyTo(prevGray);
+    document.getElementById('info').textContent = tracking ? `${pts3d.length} points` : 'searching…';
+    if (!VIDEO.paused) VIDEO.requestVideoFrameCallback(processFrame);
+}
+
+// Webcam instead: VIDEO.srcObject = await navigator.mediaDevices.getUserMedia({ video: true }), wrap a print of
+// label_proverbs.jpg (14 cm wide) around a can of radius 3.3 cm and set f to your camera's focal length in pixels.
+document.getElementById('play').onclick = () => {
+    if (VIDEO.paused) { VIDEO.play(); VIDEO.requestVideoFrameCallback(processFrame); document.getElementById('play').textContent = 'Stop'; }
+    else { VIDEO.pause(); document.getElementById('play').textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Object Tracking with CamShift · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>.stage > canvas + canvas { cursor: crosshair; touch-action: none; }</style>
+</head>
+
+<body>
+    <h1>Colour-based object tracking (CamShift)</h1>
+    <p class="lead">Drag a box around an object. Its hue histogram becomes the model; every frame is
+        back-projected onto that histogram (a "how much does this pixel look like the object" map) and
+        CamShift climbs to the densest region, adapting the size and rotation of the window.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <button id="btnSample" disabled>Play sample video</button>
+        <button id="btnCam" disabled>Start camera</button>
+        <label>Video file <input type="file" id="file" accept="video/*"></label>
+        <button id="btnPause" class="outlined" disabled>Pause</button>
+        <label><input type="checkbox" id="showBP"> Show back-projection</label>
+        <label title="meanShift keeps the window size fixed; CamShift adapts size and angle"><input type="checkbox" id="fixed"> Fixed size (meanShift)</label>
+    </div>
+
+    <div class="row">
+        <figure>
+            <div class="stage"><canvas id="view"></canvas><canvas id="overlay"></canvas></div>
+            <figcaption>Drag a box around the object to track (on the sample: the yellow ball)</figcaption>
+        </figure>
+        <figure><canvas id="bp"></canvas><figcaption>Back-projection (probability map)</figcaption></figure>
+    </div>
+    <pre id="info"></pre>
+    <p class="credit">Sample video: <a href="https://commons.wikimedia.org/wiki/File:Blocked-pendulum-slow-motion.webm">"Blocked pendulum slow motion"</a>
+        by MikeRun, <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>, via Wikimedia Commons;
+        cut to 10 s (from 3.6 s), cropped to 4:3, scaled to 640×480, re-encoded (H.264, no audio). The adapted clip is
+        shared under the same licence.</p>
+
+    <script>
+        /* Pipeline (every frame):
+         *   RGBA frame -> RGB -> HSV
+         *   back-projection: for every pixel, look up how often its hue occurred inside the selected box
+         *   mask out dark / grey pixels (their hue is noise)
+         *   CamShift: mean-shift the window to the densest part of the back-projection, then fit an
+         *   oriented box (size + angle) to it. The window found this frame is the start of the next search. */
+        const $ = id => document.getElementById(id);
+        const W = 640, H = 480;
+        const LOW = [0, 60, 100, 0], HIGH = [180, 255, 255, 0];  // HSV range of "colourful and bright enough" pixels
+        let frame, rgb, hsv, bp, hist, mask, lo, hi;               // allocated once, reused every frame
+        let trackWindow = null, video = null, readFrame = null, paused = false, lastBox = null, frames = 0;
+        const overlay = $('overlay'), octx = overlay.getContext('2d');
+
+        window.Module = {
+            onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                frame = new cv.Mat(H, W, cv.CV_8UC4);
+                rgb = new cv.Mat(); hsv = new cv.Mat(); bp = new cv.Mat(); hist = new cv.Mat(); mask = new cv.Mat();
+                lo = new cv.Mat(H, W, cv.CV_8UC3, LOW); hi = new cv.Mat(H, W, cv.CV_8UC3, HIGH);
+                $('view').width = overlay.width = $('bp').width = W;
+                $('view').height = overlay.height = $('bp').height = H;
+                ['btnSample', 'btnCam', 'btnPause'].forEach(id => $(id).disabled = false);
+                requestAnimationFrame(loop);
+            }
+        };
+
+        // Each source button is a start / stop toggle; starting one source stops the other.
+        let kind = null;   // null | 'sample' | 'file' | 'camera'
+        function stopVideo() {
+            if (video) { video.pause(); if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop()); video.srcObject = null; video = null; }
+            readFrame = null; kind = null; paused = false;
+            $('btnSample').textContent = 'Play sample video'; $('btnCam').textContent = 'Start camera'; $('btnPause').textContent = 'Pause';
+        }
+        function useVideo(v, defaultBox, k) {
+            stopVideo();
+            video = v; kind = k; trackWindow = null; lastBox = null; frames = 0;
+            if (k === 'sample') $('btnSample').textContent = 'Stop';
+            if (k === 'camera') $('btnCam').textContent = 'Stop camera';
+            const c = document.createElement('canvas'); c.width = W; c.height = H;
+            const ctx = c.getContext('2d', { willReadFrequently: true });
+            let last = -1;
+            // copies the current video frame (letterboxed into W x H) into `frame`; false if there is no new frame
+            readFrame = () => {
+                if (v.readyState < 2 || v.currentTime === last) return false;
+                last = v.currentTime;
+                const s = Math.min(W / v.videoWidth, H / v.videoHeight), dw = v.videoWidth * s, dh = v.videoHeight * s;
+                ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+                ctx.drawImage(v, (W - dw) / 2, (H - dh) / 2, dw, dh);
+                frame.data.set(ctx.getImageData(0, 0, W, H).data);
+                // learn the default box on the first non-black frame (the sample clip starts with a black frame)
+                if (defaultBox && !trackWindow && !isBlank()) { learn(defaultBox); defaultBox = null; }
+                return true;
+            };
+        }
+
+        function isBlank() {
+            let s = 0; const d = frame.data;
+            for (let i = 0; i < d.length; i += 4 * 97) s += d[i] + d[i + 1] + d[i + 2];
+            return s / (3 * d.length / (4 * 97)) < 8;
+        }
+
+        function newVideo(src) {
+            const v = document.createElement('video');
+            v.muted = true; v.playsInline = true; v.loop = true; v.src = src;
+            return v;
+        }
+
+        $('btnSample').onclick = async () => {
+            if (kind === 'sample') { stopVideo(); return; }
+            // Load the clip as a blob so it can be seeked/looped even on servers without Range support.
+            const blob = await (await fetch('pendulum_ball.mp4')).blob();
+            const v = newVideo(URL.createObjectURL(blob));
+            // the yellow tennis ball in the first frame (the clip is 640x480 already)
+            useVideo(v, { x: 433, y: 353, w: 40, h: 38 }, 'sample');
+            await v.play();
+        };
+        $('file').onchange = e => {
+            const f = e.target.files[0]; if (!f) return;
+            const v = newVideo(URL.createObjectURL(f)); useVideo(v, null, 'file'); v.play().catch(() => {});
+        };
+        $('btnCam').onclick = async () => {
+            if (kind === 'camera') { stopVideo(); return; }
+            stopVideo();
+            const v = document.createElement('video'); v.muted = true; v.playsInline = true;
+            try {
+                v.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: W }, height: { ideal: H } }, audio: false });
+            } catch (e) { $('info').textContent = 'Camera not available: ' + e.message; return; }
+            await v.play(); useVideo(v, null, 'camera');
+        };
+        $('btnPause').onclick = () => {
+            paused = !paused; $('btnPause').textContent = paused ? 'Resume' : 'Pause';
+            if (video && !video.srcObject) paused ? video.pause() : video.play();
+        };
+
+        // Build the hue histogram of the selected region. Dark / unsaturated pixels have unreliable hue,
+        // so they are masked out with inRange on S and V.
+        function learn(box) {
+            box = clampBox(box);
+            cv.cvtColor(frame, rgb, cv.COLOR_RGBA2RGB);
+            cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
+            const r = new cv.Rect(box.x, box.y, box.w, box.h);
+            const roi = hsv.roi(r), roiMask = new cv.Mat();
+            const loR = lo.roi(r), hiR = hi.roi(r);
+            cv.inRange(roi, loR, hiR, roiMask);
+            const vec = new cv.MatVector(); vec.push_back(roi);
+            cv.calcHist(vec, [0], roiMask, hist, [30], [0, 180]);
+            cv.normalize(hist, hist, 0, 255, cv.NORM_MINMAX);
+            [roi, roiMask, loR, hiR, vec].forEach(m => m.delete());
+            trackWindow = r;
+        }
+        function clampBox(b) {
+            const x = Math.max(0, Math.min(W - 2, Math.round(b.x))), y = Math.max(0, Math.min(H - 2, Math.round(b.y)));
+            return { x, y, w: Math.max(1, Math.min(W - x, Math.round(b.w))), h: Math.max(1, Math.min(H - y, Math.round(b.h))) };
+        }
+
+        // Process one frame (if a new one is available). Separate from loop() so it can be driven manually.
+        function step() {
+            if (!readFrame || paused || !readFrame()) return false;
+            cv.cvtColor(frame, rgb, cv.COLOR_RGBA2RGB);
+            let text = 'Drag a box around the object to start tracking.';
+            if (trackWindow) {
+                const t0 = performance.now();
+                cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
+                const vec = new cv.MatVector(); vec.push_back(hsv);
+                cv.calcBackProject(vec, [0], hist, bp, [0, 180], 1);
+                vec.delete();
+                cv.inRange(hsv, lo, hi, mask);          // also ignore dark / grey pixels in the frame
+                cv.bitwise_and(bp, mask, bp);
+                const crit = new cv.TermCriteria(cv.TermCriteria_EPS | cv.TermCriteria_COUNT, 10, 1);
+                let box;
+                if ($('fixed').checked) {
+                    // plain mean shift: the window moves but keeps its size
+                    const [, win] = cv.meanShift(bp, trackWindow, crit);
+                    trackWindow = win;
+                    box = { center: { x: win.x + win.width / 2, y: win.y + win.height / 2 }, size: { width: win.width, height: win.height }, angle: 0 };
+                } else {
+                    const [rbox, win] = cv.CamShift(bp, trackWindow, crit);
+                    if (win.width > 4 && win.height > 4) trackWindow = win;
+                    box = rbox;
+                }
+                const pts = cv.RotatedRect.points(box);
+                for (let i = 0; i < 4; i++) cv.line(rgb, pts[i], pts[(i + 1) % 4], [26, 115, 232, 255], 3);
+                cv.rectangle(rgb, new cv.Point(trackWindow.x, trackWindow.y),
+                    new cv.Point(trackWindow.x + trackWindow.width, trackWindow.y + trackWindow.height), [251, 188, 4, 255], 1);
+                text = `centre (${box.center.x.toFixed(0)}, ${box.center.y.toFixed(0)})  size ${box.size.width.toFixed(0)}×${box.size.height.toFixed(0)}  angle ${box.angle.toFixed(0)}°   ${(performance.now() - t0).toFixed(1)} ms`;
+                lastBox = box;
+                cv.imshow('bp', bp);
+            }
+            if ($('showBP').checked && trackWindow) cv.imshow('view', bp); else cv.imshow('view', rgb);
+            $('info').textContent = text;
+            frames++;
+            window.__debug = { frames, centerX: lastBox && lastBox.center.x, centerY: lastBox && lastBox.center.y,
+                width: lastBox && lastBox.size.width, height: lastBox && lastBox.size.height };
+            return true;
+        }
+        function loop() { step(); requestAnimationFrame(loop); }
+
+        // ---------- box selection ----------
+        let start = null;
+        const pos = e => { const b = overlay.getBoundingClientRect(); return [(e.clientX - b.left) * W / b.width, (e.clientY - b.top) * H / b.height]; };
+        overlay.addEventListener('pointerdown', e => { if (!readFrame) return; overlay.setPointerCapture(e.pointerId); start = pos(e); });
+        overlay.addEventListener('pointermove', e => {
+            if (!start) return;
+            const [x, y] = pos(e);
+            octx.clearRect(0, 0, W, H); octx.lineWidth = 2; octx.strokeStyle = '#1a73e8'; octx.setLineDash([8, 5]);
+            octx.strokeRect(start[0], start[1], x - start[0], y - start[1]);
+        });
+        overlay.addEventListener('pointerup', e => {
+            if (!start) return;
+            const [x, y] = pos(e);
+            const box = { x: Math.min(x, start[0]), y: Math.min(y, start[1]), w: Math.abs(x - start[0]), h: Math.abs(y - start[1]) };
+            start = null; octx.clearRect(0, 0, W, H);
+            if (box.w > 8 && box.h > 8) learn(box);
+        });
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+
+</html>

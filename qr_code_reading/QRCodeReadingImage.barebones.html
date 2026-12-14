@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html>
+<!-- QR code reading on a still image, minimal version. Needs code.png next to this file. -->
+<head>
+<meta charset="utf-8">
+<title>QR code reading (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    button { padding: 6px 18px; font-size: 15px; cursor: pointer; }
+    canvas { display: block; max-width: 100%; margin-top: 8px; }
+    pre { font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="img" src="code.png" style="display:none">
+<canvas id="out"></canvas>
+<pre id="info">Loading OpenCV.js...</pre>
+
+<script>
+var Module = { onRuntimeInitialized: async () => {
+    const img = document.getElementById('img');
+    await (img.complete ? null : new Promise(r => img.onload = r));
+
+    // 1. read the image (not CSS-scaled, so cv.imread gets its natural size) and convert RGBA -> RGB
+    const src = cv.imread(img);
+    const rgb = new cv.Mat();
+    cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB);
+
+    // 2. detect + decode: find the three finder squares, warp the code to a square, read the bits
+    const detector = new cv.QRCodeDetector();
+    const points = new cv.Mat();     // the 4 corners of the code (1x4, float x/y pairs)
+    const straight = new cv.Mat();   // the rectified code
+    const text = detector.detectAndDecode(rgb, points, straight);
+
+    // 3. draw the 4 corners as a green outline
+    if (points.rows * points.cols >= 4) {
+        const p = points.data32F;
+        for (let i = 0; i < 4; i++) {
+            const j = (i + 1) % 4;
+            cv.line(src, new cv.Point(p[2 * i], p[2 * i + 1]), new cv.Point(p[2 * j], p[2 * j + 1]), [0, 200, 0, 255], 3);
+        }
+    }
+    cv.imshow('out', src);
+    document.getElementById('info').textContent = text ? 'Decoded: ' + text : 'No QR code decoded.';
+
+    // 4. free memory
+    [src, rgb, detector, points, straight].forEach(m => m.delete());
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<!-- Displaying video frames with OpenCV, minimal version. Needs goldfish_tank.mp4 next to this file
+     ("Goldfish in a tank" by Jelene Morris, CC BY 2.0, https://commons.wikimedia.org/wiki/File:Goldfish_in_a_tank.webm). -->
+<head><meta charset="utf-8"><title>Displaying video (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<button id="play" disabled>Play</button><br>
+<!-- cv.VideoCapture reads video.width x video.height pixels, so these attributes must match the Mats -->
+<video id="video" src="goldfish_tank.mp4" width="400" height="300" muted playsinline loop></video>
+<canvas id="out"></canvas>
+
+<script>
+const video = document.getElementById('video');
+let src, dst, cap;
+
+var Module = { onRuntimeInitialized: () => {
+    // 1. allocate the Mats once and reuse them for every frame (no per-frame allocations = no leaks)
+    src = new cv.Mat(video.height, video.width, cv.CV_8UC4);   // RGBA frame
+    dst = new cv.Mat(video.height, video.width, cv.CV_8UC1);   // grayscale result
+    // 2. VideoCapture wraps the <video> element (it draws it to a hidden canvas internally)
+    cap = new cv.VideoCapture(video);
+    document.getElementById('play').disabled = false;
+} };
+
+function processFrame() {
+    if (video.paused) return;
+    cap.read(src);                                   // 3. current video frame -> src
+    cv.cvtColor(src, dst, cv.COLOR_RGBA2GRAY);       // 4. any processing, here grayscale
+    cv.imshow('out', dst);                           // 5. show it
+    requestAnimationFrame(processFrame);
+}
+
+// Webcam instead of the file: video.srcObject = await navigator.mediaDevices.getUserMedia({ video: true });
+// (then stop it with video.srcObject.getTracks().forEach(t => t.stop())).
+document.getElementById('play').onclick = async () => {
+    const btn = document.getElementById('play');
+    if (video.paused) { await video.play(); btn.textContent = 'Stop'; processFrame(); }
+    else { video.pause(); btn.textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<!-- Subtracting images, minimal version. Needs sub_after.jpg and sub_before.jpg next to this file. -->
+<head><meta charset="utf-8"><title>Subtracting images (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    img, video, canvas { margin: 4px; vertical-align: top; }   /* never CSS-scale a source <img>: cv.imread uses its displayed size */
+    canvas { max-width: 100%; border: 1px solid #ccc; }
+    button { padding: 6px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<img id="img1" src="sub_after.jpg"> <img id="img2" src="sub_before.jpg">
+<canvas id="out"></canvas>
+
+<script>
+var Module = { onRuntimeInitialized: async () => {
+    await Promise.all([...document.images].map(im => im.complete || new Promise(r => im.onload = r)));   // wait until both images are loaded
+
+    // 1. image -> cv.Mat (RGBA). cv.imread uses the displayed size: don't CSS-scale the <img>.
+    const src1 = cv.imread('img1');
+    const src2 = cv.imread('img2');
+    cv.resize(src2, src2, new cv.Size(src1.cols, src1.rows));   // same size and type needed
+
+    // 2. drop the alpha channel first: otherwise alpha 255 - 255 = 0 makes the result fully transparent
+    const rgb1 = new cv.Mat(), rgb2 = new cv.Mat(), dst = new cv.Mat();
+    cv.cvtColor(src1, rgb1, cv.COLOR_RGBA2RGB);
+    cv.cvtColor(src2, rgb2, cv.COLOR_RGBA2RGB);
+
+    // 3. dst = src1 - src2 per pixel; negative results are clamped to 0 (saturation)
+    cv.subtract(rgb1, rgb2, dst);
+    cv.imshow('out', dst);            // imshow accepts 1, 3 or 4 channel Mats
+
+    // 4. free the WebAssembly memory
+    [src1, src2, rgb1, rgb2, dst].forEach(m => m.delete());
+} };
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

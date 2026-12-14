@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html>
+<!-- Deformable (bending) surface tracking, minimal version. Needs flag_mexico.mp4 and flag_mexico_frame_ref.jpg next to this file. -->
+<head>
+<meta charset="utf-8">
+<title>Deformable surface tracking (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 24px; color: #202124; }
+    .controls { display: flex; align-items: center; gap: 16px; margin-bottom: 12px; }
+    button { padding: 8px 20px; border: 0; border-radius: 18px; background: #1a73e8; color: #fff; cursor: pointer; }
+    button:disabled { background: #dadce0; cursor: default; }
+    canvas { max-width: 100%; border-radius: 8px; }
+    video { display: none; }
+</style>
+</head>
+<body>
+<div class="controls"><button id="play" disabled>Play</button><span id="info">Loading OpenCV.js...</span></div>
+<canvas id="out"></canvas>
+<video id="video" src="flag_mexico.mp4" muted playsinline loop></video>
+
+<script>
+// A GX x GY mesh over the reference image is fitted to every frame by comparing the REFERENCE itself with the frame
+// through the mesh (model-to-frame, so errors do not pile up). The unknowns are the 2D positions of the mesh vertices.
+// The full page adds: Lucas-Kanade points for the motion prediction, an outline-to-edge term (keeps the mesh border
+// on the page edge), a brightness gain, robust scale estimation, smarter recovery and an image re-textured onto the mesh.
+// For the webcam: VIDEO.srcObject = await navigator.mediaDevices.getUserMedia({ video: true }) and use a photo of your page.
+const VIDEO = document.getElementById('video'), W = 640, H = 480, GX = 12, GY = 8, NV = GX * GY, N2 = 2 * NV;
+const ITERS = [2, 3, 5, 6], BEND = 0.02, MEMB = 1, TIE = 0.01;          // Gauss-Newton iterations on pyramid level 0..3
+let orb, matcher, none, refKps, refDesc, rgba, gray, ctx, tmp, REF = [], model = [], frameF, V = null;
+
+// 1. Feature images: brightness + two colour channels divided by brightness (they barely change in the shadow of a
+//    fold), blurred, as a 4-level pyramid (level l = 1/2^l size) with x / y gradients (Sobel): out[l] = [F, Gx, Gy].
+function pyramid(src, out) {
+    const d = src.data, f = tmp.data32F;
+    for (let i = 0; i < src.rows * src.cols; i++) {
+        const r = d[4 * i], g = d[4 * i + 1], b = d[4 * i + 2], y = (r + g + b) / 3, s = 100 / (y + 25);
+        f[3 * i] = 0.5 * y; f[3 * i + 1] = (r - g) * s; f[3 * i + 2] = 0.7 * ((r + g) / 2 - b) * s;
+    }
+    cv.GaussianBlur(tmp, out[0][0], new cv.Size(5, 5), 1);
+    for (let l = 0; l < 4; l++) {
+        if (l > 0) cv.pyrDown(out[l - 1][0], out[l][0]);
+        cv.Sobel(out[l][0], out[l][1], cv.CV_32F, 1, 0, 3, 0.125); cv.Sobel(out[l][0], out[l][2], cv.CV_32F, 0, 1, 3, 0.125);
+    }
+}
+const newPyramid = () => [0, 1, 2, 3].map(() => [new cv.Mat(), new cv.Mat(), new cv.Mat()]);
+
+// triangle (3 vertex ids) and barycentric weights of reference point (x, y) in the regular grid
+function bary(x, y, rw, rh) {
+    const u = x / (rw - 1) * (GX - 1), v = y / (rh - 1) * (GY - 1), i = Math.min(GX - 2, u | 0), j = Math.min(GY - 2, v | 0);
+    const fu = u - i, fv = v - j, a = j * GX + i;
+    return fu >= fv ? [a, a + 1, a + GX + 1, 1 - fu, fu - fv, fv] : [a, a + GX + 1, a + GX, 1 - fv, fu, fv - fu];
+}
+
+// 2. Regularisers (NV x NV, same for x and y). B = bending: second differences of 3 vertices in a row (zero for any
+//    affine map of the grid, so the mesh may move, turn and scale but bends only where the image says so).
+//    M = membrane + tie on the change from the previous mesh: neighbours move alike, so plain areas cannot collapse.
+const B = new Float64Array(NV * NV), M = new Float64Array(NV * NV);
+for (let k = 0; k < NV; k++) for (const s of [1, GX]) {
+    M[k * NV + k] += TIE / 2;
+    if ((s === 1 ? k % GX : (k / GX | 0)) + 1 >= (s === 1 ? GX : GY)) continue;
+    for (const [a, b, c] of [[k, k, 1], [k, k + s, -1], [k + s, k, -1], [k + s, k + s, 1]]) M[a * NV + b] += MEMB * c;
+    if ((s === 1 ? k % GX : (k / GX | 0)) + 2 >= (s === 1 ? GX : GY)) continue;
+    const t = [[k, 1], [k + s, -2], [k + 2 * s, 1]];
+    for (const [a, ca] of t) for (const [b, cb] of t) B[a * NV + b] += BEND * ca * cb;
+}
+
+var Module = { onRuntimeInitialized: async () => {
+    const img = new Image(); await new Promise(r => { img.onload = r; img.src = 'flag_mexico_frame_ref.jpg'; });
+    const ref = cv.imread(img), refGray = new cv.Mat(), refF = newPyramid();
+    tmp = new cv.Mat(ref.rows, ref.cols, cv.CV_32FC3); pyramid(ref, refF);
+    // 3. Template samples per level: reference pixels with a strong gradient (band edges, emblem, creases); each keeps
+    //    its triangle + barycentric weights (fixed) and its feature values T. Plain areas say nothing about motion.
+    for (let l = 0; l < 4; l++) {
+        const [F, Gx, Gy] = refF[l], w = F.cols, f = F.data32F, gx = Gx.data32F, gy = Gy.data32F, c = [];
+        for (let y = 1; y < F.rows - 1; y += l ? 1 : 2) for (let x = 1; x < w - 1; x += l ? 1 : 2) {
+            const o = 3 * (y * w + x); let m = 0; for (let k = 0; k < 3; k++) m += gx[o + k] ** 2 + gy[o + k] ** 2;
+            if ((x << l) < ref.cols - 1 && (y << l) < ref.rows - 1) c.push([m * 4 ** l, ...bary(x << l, y << l, ref.cols, ref.rows), f[o], f[o + 1], f[o + 2]]);
+        }
+        const thr = Math.max(4, c.map(s => s[0]).sort((a, b) => a - b)[c.length >> 1]), keep = c.filter(s => s[0] > thr);
+        model.push(keep.filter((_, i) => i % Math.ceil(keep.length / 3000) === 0));        // at most ~3000 samples
+    }
+    refF.flat().forEach(m => m.delete()); tmp.delete(); tmp = new cv.Mat(H, W, cv.CV_32FC3); frameF = newPyramid();
+    for (let k = 0; k < NV; k++) REF.push((k % GX) / (GX - 1) * (ref.cols - 1), Math.floor(k / GX) / (GY - 1) * (ref.rows - 1));
+    orb = new cv.ORB(1500); matcher = new cv.BFMatcher(cv.NORM_HAMMING, false); none = new cv.Mat();   // for detection
+    cv.cvtColor(ref, refGray, cv.COLOR_RGBA2GRAY); refKps = new cv.KeyPointVector(); refDesc = new cv.Mat();
+    orb.detectAndCompute(refGray, none, refKps, refDesc); ref.delete(); refGray.delete();
+    rgba = new cv.Mat(H, W, cv.CV_8UC4); gray = new cv.Mat();
+    const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    document.getElementById('play').disabled = false; document.getElementById('info').textContent = '';
+} };
+
+// 4. DETECT: ORB matches (ratio test) + RANSAC homography; the flat reference grid mapped through it starts the mesh
+function detect() {
+    const kps = new cv.KeyPointVector(), desc = new cv.Mat(), mv = new cv.DMatchVectorVector(), src = [], dst = [];
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY); orb.detectAndCompute(gray, none, kps, desc);
+    if (desc.rows > 0) matcher.knnMatch(refDesc, desc, mv, 2);
+    for (let i = 0; i < mv.size(); i++) {
+        const m = mv.get(i);
+        if (m.size() === 2 && m.get(0).distance < 0.75 * m.get(1).distance) {
+            const a = refKps.get(m.get(0).queryIdx).pt, b = kps.get(m.get(0).trainIdx).pt; src.push(a.x, a.y); dst.push(b.x, b.y);
+        }
+        m.delete();
+    }
+    [kps, desc, mv].forEach(m => m.delete());
+    if (src.length < 24) return null;
+    const s = cv.matFromArray(src.length / 2, 1, cv.CV_32FC2, src), d = cv.matFromArray(dst.length / 2, 1, cv.CV_32FC2, dst);
+    const Hm = cv.findHomography(s, d, cv.RANSAC, 4), h = Hm.data64F, M = Hm.empty() ? null : new Float64Array(N2);
+    for (let k = 0; M && k < NV; k++) {
+        const x = REF[2 * k], y = REF[2 * k + 1], z = h[6] * x + h[7] * y + h[8];
+        M[2 * k] = (h[0] * x + h[1] * y + h[2]) / z; M[2 * k + 1] = (h[3] * x + h[4] * y + h[5]) / z;
+    }
+    [s, d, Hm].forEach(m => m.delete());
+    return M;
+}
+
+// 5. REGISTER: Gauss-Newton on the vertices, coarse to fine. Each sample's frame feature f at its mesh position should
+//    equal T: residual r = f - T, Jacobian = image gradient * barycentric weight. Solve (J'WJ + B + M) dV =
+//    -(J'Wr + B V + M (V - P)) with cv.solve (P = start mesh). Returns the share of samples that match well.
+function register(P) {
+    const A = new Float64Array(N2 * N2), b = new Float64Array(N2); let good = 0;
+    for (let l = 3; l >= 0; l--) for (let it = 0; it < ITERS[l]; it++) {
+        const sc = 1 / (1 << l), [F, Gx, Gy] = frameF[l], w = F.cols, f = F.data32F, gx = Gx.data32F, gy = Gy.data32F;
+        A.fill(0); b.fill(0); good = 0;
+        for (const [, i0, i1, i2, b0, b1, b2, ...T] of model[l]) {
+            const x = (b0 * V[2 * i0] + b1 * V[2 * i1] + b2 * V[2 * i2]) * sc, y = (b0 * V[2 * i0 + 1] + b1 * V[2 * i1 + 1] + b2 * V[2 * i2 + 1]) * sc;
+            if (!(x >= 0 && y >= 0 && x < w - 1 && y < F.rows - 1)) continue;
+            const o = 3 * ((y | 0) * w + (x | 0)), fx = x % 1, fy = y % 1, at = (a, c) =>        // bilinear sample
+                (1 - fy) * ((1 - fx) * a[o + c] + fx * a[o + 3 + c]) + fy * ((1 - fx) * a[o + 3 * w + c] + fx * a[o + 3 * w + 3 + c]);
+            let m00 = 0, m01 = 0, m11 = 0, v0 = 0, v1 = 0, e = 0;
+            for (let c = 0; c < 3; c++) {
+                const r = at(f, c) - T[c], dx = at(gx, c) * sc, dy = at(gy, c) * sc;
+                m00 += dx * dx; m01 += dx * dy; m11 += dy * dy; v0 += r * dx; v1 += r * dy; e += r * r;
+            }
+            if (e < 400) good++;
+            const wt = e < 400 ? 1 : 20 / Math.sqrt(e), ids = [i0, i1, i2], bw = [b0, b1, b2];   // Huber weight
+            for (let p = 0; p < 3; p++) {
+                b[2 * ids[p]] += wt * bw[p] * v0; b[2 * ids[p] + 1] += wt * bw[p] * v1;
+                for (let q = 0; q < 3; q++) {
+                    const k = 2 * ids[p] * N2 + 2 * ids[q], s = wt * bw[p] * bw[q];
+                    A[k] += s * m00; A[k + 1] += s * m01; A[k + N2] += s * m01; A[k + N2 + 1] += s * m11;
+                }
+            }
+        }
+        let tr = 0; for (let i = 0; i < N2; i++) tr += A[i * N2 + i];
+        const n = N2 / Math.max(tr, 1e-9), stiff = 1 << l;                // data term normalised (mean diagonal 1)
+        for (let i = 0; i < N2 * N2; i++) A[i] *= n;
+        for (let i = 0; i < N2; i++) { b[i] *= -n; A[i * N2 + i] += 1e-3; }
+        for (let p = 0; p < NV; p++) for (let q = 0; q < NV; q++) for (let d = 0; d < 2; d++) {
+            const kb = stiff * B[p * NV + q], km = M[p * NV + q];
+            A[(2 * p + d) * N2 + 2 * q + d] += kb + km; b[2 * p + d] -= kb * V[2 * q + d] + km * (V[2 * q + d] - P[2 * q + d]);
+        }
+        const Am = cv.matFromArray(N2, N2, cv.CV_64F, A), bm = cv.matFromArray(N2, 1, cv.CV_64F, b), dV = new cv.Mat();
+        cv.solve(Am, bm, dV, cv.DECOMP_CHOLESKY);                         // symmetric positive definite system
+        for (let i = 0; i < N2; i++) V[i] += Math.max(-3 / sc, Math.min(3 / sc, dV.data64F[i]));   // limited step
+        [Am, bm, dV].forEach(m => m.delete());
+    }
+    return good / model[0].length;
+}
+
+function processFrame() {
+    ctx.drawImage(VIDEO, 0, 0, W, H);
+    rgba.data.set(ctx.getImageData(0, 0, W, H).data);
+    pyramid(rgba, frameF);
+    let q = V ? register(V.slice()) : 0;                                  // 6. track: start from the last mesh
+    if (q < 0.3) { V = detect(); q = V ? register(V.slice()) : 0; if (q < 0.45) V = null; }   // lost: re-detect
+    if (V) {                                                             // 7. draw the mesh
+        const P = k => new cv.Point(V[2 * k], V[2 * k + 1]), col = [255, 160, 0, 255];
+        for (let k = 0; k < NV; k++) {
+            if (k % GX < GX - 1) cv.line(rgba, P(k), P(k + 1), col, 1);
+            if (k + GX < NV) cv.line(rgba, P(k), P(k + GX), col, 1);
+        }
+    }
+    cv.imshow('out', rgba);
+    document.getElementById('info').textContent = V ? `tracking: ${(100 * q).toFixed(0)} % of the reference matches` : 'searching';
+    if (!VIDEO.paused) requestAnimationFrame(processFrame);
+}
+
+document.getElementById('play').onclick = e => {
+    if (VIDEO.paused) { VIDEO.play(); requestAnimationFrame(processFrame); e.target.textContent = 'Stop'; }
+    else { VIDEO.pause(); e.target.textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

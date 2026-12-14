@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html>
+<!-- Background subtraction (MOG2), minimal version. Needs vtest.mp4 next to this file. -->
+<head>
+<meta charset="utf-8">
+<title>Background subtraction MOG2 (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    button { padding: 6px 18px; font-size: 15px; cursor: pointer; }
+    canvas { display: block; max-width: 100%; margin-top: 8px; }
+    pre { font-size: 14px; }
+    .row { display: flex; gap: 12px; }
+    .row canvas { max-width: 49%; }
+</style>
+</head>
+<body>
+<button id="play" disabled>Play</button>
+<div class="row"><canvas id="mask"></canvas> <canvas id="out"></canvas></div>
+<video id="video" src="vtest.mp4" muted playsinline loop style="display:none"></video>
+<!-- Webcam instead: VIDEO.srcObject = await navigator.mediaDevices.getUserMedia({ video: true }); VIDEO.play();
+     (keep the camera still: MOG2 learns the background of a static view) -->
+
+<script>
+const VIDEO = document.getElementById('video');
+let W, H, src, rgb, fg, mask, green, kernel, mog, ctx;
+
+var Module = { onRuntimeInitialized: async () => {
+    await new Promise(r => VIDEO.readyState >= 2 ? r() : (VIDEO.onloadeddata = r));
+    W = VIDEO.videoWidth; H = VIDEO.videoHeight;
+    src = new cv.Mat(H, W, cv.CV_8UC4); rgb = new cv.Mat(); fg = new cv.Mat(); mask = new cv.Mat();
+    green = new cv.Mat(H, W, cv.CV_8UC3);
+    kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(5, 5));
+    // 1. the subtractor: a mixture of Gaussians per pixel learned over the last 500 frames
+    //    (history, varThreshold, detectShadows)
+    mog = new cv.BackgroundSubtractorMOG2(500, 16, true);
+    const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    document.getElementById('play').disabled = false;
+} };
+
+function processFrame() {
+    ctx.drawImage(VIDEO, 0, 0, W, H);
+    src.data.set(ctx.getImageData(0, 0, W, H).data);
+    cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB);
+    // 2. update the background model and get the foreground mask (255 = moving, 127 = shadow, 0 = background)
+    mog.apply(rgb, fg);
+    // 3. drop the shadows, remove speckles, fill small holes
+    cv.threshold(fg, mask, 200, 255, cv.THRESH_BINARY);
+    cv.morphologyEx(mask, mask, cv.MORPH_OPEN, kernel);
+    cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, kernel);
+    // 4. paste the moving pixels onto a green background
+    green.setTo(new cv.Scalar(0, 177, 64));
+    rgb.copyTo(green, mask);
+    cv.imshow('mask', mask);
+    cv.imshow('out', green);
+    if (!VIDEO.paused) requestAnimationFrame(processFrame);
+}
+
+document.getElementById('play').onclick = () => {
+    if (VIDEO.paused) { VIDEO.play(); requestAnimationFrame(processFrame); document.getElementById('play').textContent = 'Stop'; }
+    else { VIDEO.pause(); document.getElementById('play').textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>

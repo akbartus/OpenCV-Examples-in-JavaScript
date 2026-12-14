@@ -1,30 +1,87 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
+
 <head>
-  <title>Simple Template Matching in OpenCV.js</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Template matching · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        .row figure { flex: 1 1 280px; max-width: 360px; }
+        .row figure img, .row figure canvas { width: 100%; }
+    </style>
 </head>
+
 <body>
-    <img id="referenceImage" src="img1.jpg" alt="Reference Image" >
-    <img id="imgToFind" src="img2.jpg" alt="Test Image">
-    <button id="matchButton">Match Template</button>
-  <canvas id="canvasOutput"></canvas> <!-- Add the canvas element for test image -->
-  <script src="https://docs.opencv.org/4.8.0/opencv.js"></script>
-  <script>
-    const matchButton = document.getElementById('matchButton');
-    matchButton.addEventListener('click', () => {
-      let src = cv.imread('referenceImage');
-      let templ = cv.imread('imgToFind');
-      let dst = new cv.Mat();
-      let mask = new cv.Mat();
-      cv.matchTemplate(src, templ, dst, cv.TM_CCOEFF, mask);
-      let result = cv.minMaxLoc(dst, mask);
-      let maxPoint = result.maxLoc;
-      let color = new cv.Scalar(255, 0, 0, 255);
-      let point = new cv.Point(maxPoint.x + templ.cols, maxPoint.y + templ.rows);
-      cv.rectangle(src, maxPoint, point, color, 2, cv.LINE_8, 0);
-      cv.imshow('canvasOutput', src);
-      src.delete(); dst.delete(); mask.delete();
-    });
-  </script>
+    <h1>Template matching</h1>
+    <p class="lead"><code>cv.matchTemplate</code> slides the small template over the image and scores every position;
+        <code>cv.minMaxLoc</code> finds the best score. It works when the object appears at the same size and
+        rotation as in the template.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <button id="matchButton" disabled>Match template</button>
+        <label>Method
+            <select id="method">
+                <option value="TM_CCOEFF_NORMED">TM_CCOEFF_NORMED</option>
+                <option value="TM_CCOEFF">TM_CCOEFF</option>
+                <option value="TM_CCORR_NORMED">TM_CCORR_NORMED</option>
+                <option value="TM_SQDIFF_NORMED">TM_SQDIFF_NORMED (lowest = best)</option>
+            </select>
+        </label>
+    </div>
+    <div class="row">
+        <figure><img id="referenceImage" src="template_eggs.jpg" alt="Image to search"><figcaption>Image</figcaption></figure>
+        <figure style="max-width:160px"><img id="imgToFind" src="template_eggs_yolk.jpg" alt="Template"><figcaption>Template</figcaption></figure>
+        <figure><canvas id="canvasOutput"></canvas><figcaption>Best match</figcaption></figure>
+    </div>
+    <pre id="info"></pre>
+
+    <p class="lead" style="font-size: 0.85em">Sample photo: <a href="https://commons.wikimedia.org/wiki/File:Egg_cartons_with_chicken_eggs_03.jpg">"Egg cartons with chicken eggs 03"</a> by Krzysztof Golik, <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>, via Wikimedia Commons; resized; the template is cut from the same photo.</p>
+    <script>
+        const $ = id => document.getElementById(id);
+        // cv.imread(<img>) uses the *displayed* size of the image (CSS may shrink it), so read the
+        // image at its natural size through an off-screen canvas instead.
+        function imreadNatural(im) {
+            const c = document.createElement('canvas');
+            c.width = im.naturalWidth; c.height = im.naturalHeight;
+            c.getContext('2d').drawImage(im, 0, 0);
+            return cv.imread(c);
+        }
+        // resolves when every <img> on the page has finished loading
+        const imagesLoaded = () => Promise.all([...document.images].map(im => im.complete ? 0 : new Promise(r => im.onload = im.onerror = r)));
+
+        function match() {
+            const src = imreadNatural($('referenceImage'));
+            const templ = imreadNatural($('imgToFind'));
+            const dst = new cv.Mat(), mask = new cv.Mat();
+            const method = cv[$('method').value];
+            // dst[y][x] = similarity of the template placed with its top-left corner at (x, y)
+            cv.matchTemplate(src, templ, dst, method, mask);
+            const result = cv.minMaxLoc(dst, mask);
+            // for the squared-difference methods, the best match is the minimum
+            const sq = method === cv.TM_SQDIFF || method === cv.TM_SQDIFF_NORMED;
+            const best = sq ? result.minLoc : result.maxLoc, score = sq ? result.minVal : result.maxVal;
+            cv.rectangle(src, best, new cv.Point(best.x + templ.cols, best.y + templ.rows), [234, 67, 53, 255], 4, cv.LINE_8, 0);
+            cv.imshow('canvasOutput', src);
+            $('info').textContent = `Best match at (${best.x}, ${best.y}), score ${score.toPrecision(4)}`;
+            window.__debug = { x: best.x, y: best.y, score };
+            src.delete(); templ.delete(); dst.delete(); mask.delete();
+        }
+
+        window.Module = {
+            async onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                await imagesLoaded();
+                $('matchButton').disabled = false;
+                match();
+            }
+        };
+        $('matchButton').onclick = match;
+        $('method').onchange = () => { if (!$('matchButton').disabled) match(); };
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
 </body>
+
 </html>
