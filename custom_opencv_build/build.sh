@@ -30,8 +30,6 @@ grep -q 'WRAP python js' extra_modules/rapid/CMakeLists.txt
 # std::vector<Mat> sources, std::vector<Ptr<Modality>>), so a small wrapper class cv::LinemodJS (linemod_js/ in
 # this folder) is added to the module. The depth API (RgbdNormals, DepthCleaner, RgbdPlane, depthTo3d,
 # rescaleDepth, registerDepth, warpFrame, the photometric RgbdOdometry) is bound directly (see the config).
-# Not exported for patent reasons: the ICP odometries (US8401242B2) and KinectFusion and its variants (the latter
-# are only compiled with OPENCV_ENABLE_NONFREE, which stays OFF).
 rm -rf extra_modules/rgbd
 cp -R opencv_contrib/modules/rgbd extra_modules/rgbd
 sed -i.bak 's/WRAP python)/WRAP python js)/' extra_modules/rgbd/CMakeLists.txt
@@ -94,7 +92,7 @@ python3 opencv/platforms/js/build_js.py build_js \
   --cmake_option="-DBUILD_EXAMPLES=OFF" \
   --cmake_option="-DCMAKE_CXX_STANDARD=17" \
   --build_flags="-sSINGLE_FILE_BINARY_ENCODE=0 "   # trailing space: build_js.py concatenates without one
-# OPENCV_ENABLE_NONFREE=OFF: keeps patented code out (rgbd's KinectFusion family is only compiled with NONFREE).
+# OPENCV_ENABLE_NONFREE=OFF: builds without OpenCV's non-free code.
 # CXX_STANDARD=17: embind in current Emscripten requires C++17.
 # SINGLE_FILE_BINARY_ENCODE=0: embed the WASM as base64. The newer default (raw bytes in a JS string)
 # breaks when the file is not decoded as UTF-8, e.g. a page without <meta charset="utf-8">.

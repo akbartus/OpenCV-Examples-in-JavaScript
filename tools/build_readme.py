@@ -115,10 +115,7 @@ This repository is a learning resource: for studying, teaching and experimenting
   come with no warranty and no guarantee of accuracy, robustness, security or performance, and they have not been tested
   on every browser or device.
 - **Not for decisions about people.** The person-detection, number-plate and similar demos only illustrate algorithms. Do not use them to identify, track or monitor people.
-- **Patents.** Some computer-vision methods are or were patented in some countries. Methods known to be under active
-  patents (for example KinectFusion, ICP depth-camera tracking, surface matching and OpenCV's "non-free" algorithms)
-  are deliberately left out of this repository and of its custom OpenCV.js build.
-  This is not a patent clearance and not legal advice: commercial users must do their own check.
+- **Patents.** Check patents yourself before any commercial use; nothing here is legal advice.
 - **Media licences.** Sample images and videos keep their own licences (CC0, CC BY, CC BY-SA and others, listed in
   [CREDITS.md](CREDITS.md)). Some require attribution or share-alike, and photos of people can carry personality rights.
   Reuse them only under their own terms.
@@ -133,7 +130,6 @@ its own media. The bundled OpenCV build is Apache-2.0 (its LINEMOD, RGB-D and DP
 
 This project is not affiliated with or endorsed by OpenCV.org. OpenCV is a trademark of the Open Source Vision Foundation.
 
-<sub>README generated from the gallery by `python3 tools/build_readme.py`.</sub>
 """)
 open(os.path.join(ROOT, 'README.md'), 'w', encoding='utf-8').write('\n'.join(out))
 print('README.md:', n, 'examples in', len(sections), 'sections')

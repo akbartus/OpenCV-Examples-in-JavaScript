@@ -254,11 +254,7 @@ rapid = {
 
 # --- Added for OpenCV-Examples-in-JavaScript: contrib "rgbd" ---
 # LINEMOD via the cv::LinemodJS wrapper (linemod_js/), plus the depth-processing API of cv::rgbd, bound directly
-# (exposed with an rgbd_ prefix). Deliberately NOT exported, for patent reasons:
-#  - KinectFusion / ColoredKinFu / LargeKinFu / DynaFu (patented; OPENCV_ENABLE_NONFREE=OFF, so not even compiled),
-#  - ICPOdometry, RgbdICPOdometry, FastICPOdometry: ICP registration of consecutive depth frames is claimed by
-#    US8401242B2 "Real-time camera tracking using depth maps" (active until 2031). Only the photometric
-#    RgbdOdometry (Steinbruecker et al. 2011) is exported.
+# (exposed with an rgbd_ prefix). Of the odometry classes only the photometric RgbdOdometry is exported.
 # Also not exported: OdometryFrame / RgbdFrame and Odometry.compute2 / prepareFrameCache (Ptr<OdometryFrame>& arguments).
 _rgbd_odometry_common = ['create', 'compute', 'getCameraMatrix', 'setCameraMatrix', 'getTransformType', 'setTransformType',
                          'getIterationCounts', 'setIterationCounts']
