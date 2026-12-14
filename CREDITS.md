@@ -18,7 +18,7 @@ credit.
 
 ## Methods and ideas
 
-- RAPID, OLS and GOS trackers: OpenCV contrib `rapid` module (Pavel Rojtberg), after Harris & Stennett, BMVC 1990;
+- RAPID, OLS and GOS trackers: OpenCV contrib `rapid` module (Pavel Rojtberg, Apache-2.0), after Harris & Stennett, BMVC 1990;
   Wuest et al., ISVC 2005; Seo et al., TVCG 2014.
 - Invisibility cloak calibration box and hue statistics: idea from
   [madebyparth/invisibility-cloak](https://github.com/madebyparth/invisibility-cloak) (MIT), re-implemented in JavaScript.
