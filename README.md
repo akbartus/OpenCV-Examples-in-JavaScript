@@ -447,7 +447,6 @@ This repository is a learning resource: for studying, teaching and experimenting
   come with no warranty and no guarantee of accuracy, robustness, security or performance, and they have not been tested
   on every browser or device.
 - **Not for decisions about people.** The person-detection, number-plate and similar demos only illustrate algorithms. Do not use them to identify, track or monitor people.
-- **Patents.** As far as we know, the examples use no patented methods. This is not legal advice.
 - **Media licences.** Sample images and videos keep their own licences (CC0, CC BY, CC BY-SA and others, listed in
   [CREDITS.md](CREDITS.md)). Some require attribution or share-alike, and photos of people can carry personality rights.
   Reuse them only under their own terms.
