@@ -76,7 +76,7 @@ From opencv_extra test data (published by the OpenCV project):
   OCR (SmartDoc)", ICDAR 2015.
 - `rgbd_processing/rgb/*.jpg`, `depth/*.png`, `frames.json`: TUM RGB-D benchmark,
   `rgbd_dataset_freiburg3_long_office_household`, https://cvg.cit.tum.de/data/datasets/rgbd-dataset, CC BY 4.0. 120
-  frames, resized to 320×240, poses collected into JSON (`tools/asset_generators/tum_rgbd_subset.py`). Citation:
+  frames, resized to 320×240, poses collected into JSON. Citation:
   J. Sturm, N. Engelhard, F. Endres, W. Burgard and D. Cremers, "A Benchmark for the Evaluation of RGB-D SLAM Systems",
   IROS 2012.
 - `structure_from_motion/images/church/DJI_*.jpg`: Shahriar Shahrabi, Tyrol Church Photogrammetry Dataset,
@@ -199,8 +199,7 @@ attribution of the media it shows.
 
 `rapid_3d_tracking/opencv_rapid.js` is a modified build of OpenCV 4.10.0 and opencv_contrib 4.10.0 (Apache-2.0): the
 `rapid`, `rgbd` and `dpm` modules and extra calib3d functions were added to the JavaScript bindings, and two small
-wrapper classes (`linemod_js/`, `dpm_js/`) were written for this repository. See `custom_opencv_build/` for how it is
-built. Licence and copyright notices are next to the file in `rapid_3d_tracking/`:
+wrapper classes (`linemod_js/`, `dpm_js/`) were written for this repository. Licence and copyright notices are next to the file in `rapid_3d_tracking/`:
 
 - `LICENSE-OpenCV.txt`, `COPYRIGHT-OpenCV.txt`: OpenCV, Apache-2.0.
 - `LICENSE-rgbd-linemod-WillowGarage.md`: opencv_contrib `rgbd` module, BSD (Willow Garage).

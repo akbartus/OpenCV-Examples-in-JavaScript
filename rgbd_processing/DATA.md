@@ -14,7 +14,6 @@ The page asks users to cite: J. Sturm, N. Engelhard, F. Endres, W. Burgard and D
 | `depth/000.png` … `depth/119.png` | matching depth maps, 320×240 16-bit greyscale PNG, value / 5000 = metres, 0 = no data, registered to the colour image (about 4.1 MB total) |
 | `frames.json` | intrinsics, depth scale, per-frame file names, RGB/depth/ground-truth timestamps and ground-truth camera pose |
 
-Made with `tools/asset_generators/tum_rgbd_subset.py <extracted sequence> rgbd_processing --start 1.0 --pairs 120 --step 2 --half`.
 
 Changes from the original:
 * Frames from 1.0 s after the first RGB frame (RGB timestamp 1341847981.72…, about 8.3 s); RGB and depth associated

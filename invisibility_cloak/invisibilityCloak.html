@@ -95,11 +95,11 @@
         // Built-in samples. plate: 'empty' = median of frames in [0, emptyEnd] s (fixed camera, empty scene first);
         // 'aware' = colour-aware median of frames spread over the whole clip (no empty frame available).
         const SAMPLES = {
-            // red_vehicle_street.mp4: own render (tools/asset_generators/cloak_clip_gen.py), 640x360, 30 fps, 10 s:
+            // red_vehicle_street.mp4: own render, 640x360, 30 fps, 10 s:
             // empty street until 2.55 s, a red bus (2.6-6.6 s), a red car (6.7-8.5 s), a white van that must stay (7.8-9.8 s)
             street: { src: 'red_vehicle_street.mp4', fps: 30, plate: 'empty', emptyEnd: 2.5, plateSamples: 15,
                    colour: { rgb: [200, 30, 40], ang: 35, tol: 18, cMin: 24 }, hull: true,   // vehicle red (Lab hue ~35 deg); min chroma keeps stone, skin and brown clothes out
-                   credit: 'Sample video: our own render (<code>tools/asset_generators/cloak_clip_gen.py</code>, MIT) of a procedural street with ' +
+                   credit: 'Sample video: our own render (MIT) of a procedural street with ' +
                            '<a href="https://polyhaven.com/license">CC0</a> textures from Poly Haven: ' +
                            '<a href="https://polyhaven.com/a/asphalt_02">Asphalt 02</a> (Rob Tuytel), ' +
                            '<a href="https://polyhaven.com/a/concrete_pavement">Concrete Pavement</a> (Charlotte Baglioni), ' +

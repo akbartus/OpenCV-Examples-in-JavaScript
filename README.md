@@ -28,7 +28,7 @@ open in a browser.
 - [Tracking & AR](#tracking--ar) (6)
 - [3D vision](#3d-vision) (7)
 - [Video](#video) (2)
-- [Custom OpenCV.js build](#custom-opencvjs-build) · [Repository layout](#repository-layout)
+- [Repository layout](#repository-layout)
 
 
 ## Basics
@@ -418,24 +418,10 @@ Record the background, then a cloth of one colour turns invisible (Lab colour ma
 <br clear="right">
 
 
-## Custom OpenCV.js build
-
-Most examples use the official `https://docs.opencv.org/4.10.0/opencv.js`. The 3D-vision examples (RAPID / OLS / GOS
-tracking, LINEMOD, structure from motion with dense stereo, camera calibration) need functions the official build leaves
-out. A prebuilt file is included: [`rapid_3d_tracking/opencv_rapid.js`](rapid_3d_tracking/opencv_rapid.js) (OpenCV 4.10.0 +
-opencv_contrib 4.10.0: `rapid`, `rgbd` LINEMOD via a small wrapper, calibration, two-view geometry, StereoSGBM). The recipe,
-patches and API notes are in [`custom_opencv_build/`](custom_opencv_build/README.md). In this build `cv` is a Promise:
-
-```js
-cv = await cv;
-```
-
 ## Repository layout
 
 - one folder per topic, each with `<demo>.html` and `<demo>.barebones.html` plus its sample media
 - `assets/` — shared style (`style.css`), page chrome and the Show-code panel (`ui.js`), saved camera intrinsics (`calibration.js`), shared models and videos
-- `thumbs/` — gallery thumbnails, regenerated with `node tools/thumbnails.mjs`
-- `tools/` — thumbnail and README generators, scripts that drew the generated sample images
-- `custom_opencv_build/` — how `opencv_rapid.js` is built
+- `thumbs/` — gallery thumbnails
 - `third_party_licenses/` — licence texts of MIT-licensed projects whose media or ideas are used
 

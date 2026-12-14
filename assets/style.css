@@ -233,7 +233,7 @@ pre.code .s { color: #a142f4; }
 .code-tab[aria-selected="true"] { background: var(--primary-container); color: var(--on-primary-container); }
 .code-head .code-file { flex: 1; text-align: right; padding-right: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* gallery thumbnails (thumbs/*.jpg, made by tools/thumbnails.mjs) */
+/* gallery thumbnails (thumbs/*.jpg) */
 .tile { overflow: hidden; }
 .tile .thumb { display: block; width: calc(100% + 40px); max-width: none; height: auto; margin: -18px -20px 8px; aspect-ratio: 16 / 10;
     object-fit: cover; object-position: center; align-self: stretch; border-radius: 0; box-shadow: none;
