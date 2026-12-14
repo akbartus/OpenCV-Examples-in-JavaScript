@@ -11,9 +11,10 @@ credit.
   `rapid`, `rgbd` and `dpm` modules and extra calib3d functions added. Apache-2.0; parts of `rgbd` and `dpm` are also
   BSD. See "Bundled OpenCV build" below.
 - **three.js 0.170.0** with GLTFLoader and OrbitControls: MIT, https://threejs.org, loaded from jsDelivr.
-- **Tesseract.js 5.1.1** and its `eng` language data: Apache-2.0, https://github.com/naptha/tesseract.js, loaded from
-  jsDelivr.
-- **Roboto** font: SIL Open Font License 1.1, https://fonts.google.com/specimen/Roboto, loaded from Google Fonts.
+- **Tesseract.js 5.1.1** with its core (tesseract.js-core, a WebAssembly build of Tesseract OCR) and its `eng`
+  language data: Apache-2.0, https://github.com/naptha/tesseract.js, loaded from jsDelivr.
+- **Roboto** and **Roboto Mono** fonts: SIL Open Font License 1.1,
+  https://fonts.google.com/specimen/Roboto, https://fonts.google.com/specimen/Roboto+Mono, loaded from Google Fonts.
 
 ## Methods and ideas
 
@@ -205,3 +206,10 @@ built. Licence and copyright notices are next to the file in `rapid_3d_tracking/
 - `LICENSE-rgbd-linemod-WillowGarage.md`: opencv_contrib `rgbd` module, BSD (Willow Garage).
 - `LICENSE-rgbd-KinectFusion-Baksheev.md`: `rgbd` odometry and utility sources, BSD (Anatoly Baksheev).
 - `LICENSE-dpm-Itseez.md`: opencv_contrib `dpm` module, BSD-3-Clause (Itseez).
+
+The build also contains libraries that OpenCV compiles in from its `3rdparty/` folder, and the Emscripten runtime:
+
+- `LICENSE-protobuf.txt`: Protocol Buffers (Google), BSD-3-Clause, used by the `dnn` model readers.
+- `LICENSE-flatbuffers.txt`: FlatBuffers (Google), Apache-2.0, used by the `dnn` TFLite reader.
+- `LICENSE-zlib.txt`: zlib (Jean-loup Gailly and Mark Adler), zlib licence.
+- `LICENSE-Emscripten.txt`: Emscripten runtime and system libraries, MIT / University of Illinois NCSA.
