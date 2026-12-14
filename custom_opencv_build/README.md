@@ -18,15 +18,6 @@ recipe for a custom build. The result is committed at
 Everything else in the official build (core, imgproc, objdetect incl. ArUco, video, dnn, features2d, calib3d subset, photo)
 is still included.
 
-**Deliberately left out, for patent reasons** (the gallery only contains patent-unencumbered algorithms):
-- rgbd's KinectFusion family (`kinfu::KinFu`, `colored_kinfu`, `large_kinfu`, `dynafu`): patented (see opencv_contrib
-  `modules/rgbd/README.md`). The build sets `-DOPENCV_ENABLE_NONFREE=OFF` explicitly, so this code is not even compiled.
-- rgbd's `ICPOdometry`, `RgbdICPOdometry` and `FastICPOdometry`: ICP registration of consecutive depth frames is claimed
-  by Microsoft's US8401242B2 "Real-time camera tracking using depth maps" (active until 2031). They are compiled into
-  the static library but not exported (the linker drops them). Only the photometric `RgbdOdometry`
-  (Steinbrücker, Sturm & Cremers, "Real-time visual odometry from dense RGB-D images", ICCV Workshops 2011) is exported.
-  `rgbd_Odometry.create(name)` (which could construct the ICP variants by name) is not exported either.
-
 Base: OpenCV **4.10.0** + opencv_contrib **4.10.0**, unmodified upstream sources; only the build
 configuration is changed (see below).
 
@@ -205,13 +196,13 @@ What `build.sh` changes compared to a stock `build_js.py` run, and why:
    and a `Rect*` output, and the detector is built from `std::vector<Ptr<Modality>>`; embind has no registered types for
    those, so the generated code would not compile or would not be callable. The depth-processing classes and functions of
    `cv::rgbd` are bound directly (whitelist), which needs five more `typedef`s in `core_bindings.cpp` (`RgbdNormals`,
-   `DepthCleaner`, `RgbdPlane`, `Odometry`, `RgbdOdometry`) for the same reason as step 4. The ICP odometries are compiled
-   but not exported (patent, see above); KinectFusion & co. are not compiled (`OPENCV_ENABLE_NONFREE=OFF`).
+   `DepthCleaner`, `RgbdPlane`, `Odometry`, `RgbdOdometry`) for the same reason as step 4. Only the classes listed
+   above are exported.
    A few rgbd enum constants (`Odometry_*`, `RgbdNormals_*`, `VolumeType_*`, ...) are emitted by the generator anyway; they are harmless.
 7. Copies `opencv_contrib/modules/dpm` into the extra-modules folder (`WRAP python js`) and adds the wrapper
    [`dpm_js/dpm_js.hpp`](dpm_js/dpm_js.hpp) as `include/opencv2/dpm/dpm_js.hpp` and [`dpm_js/dpm_js.cpp`](dpm_js/dpm_js.cpp)
    as `src/dpm_js.cpp`; only `cv::DPMJS` is exported.
-8. Passes `-DOPENCV_ENABLE_NONFREE=OFF` explicitly (patented code stays out even if a cached CMake value said otherwise).
+8. Passes `-DOPENCV_ENABLE_NONFREE=OFF` explicitly (non-free code stays out even if a cached CMake value said otherwise).
 9. Passes `-sSINGLE_FILE_BINARY_ENCODE=0`, so the WASM is embedded as base64. The newer default embeds raw
    bytes in a JS string, which breaks when the script is not decoded as UTF-8 (for example a page without
    `<meta charset="utf-8">`).

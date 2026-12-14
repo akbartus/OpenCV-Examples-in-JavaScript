@@ -29,7 +29,7 @@ open in a browser.
 - [Tracking & AR](#tracking--ar) (6)
 - [3D vision](#3d-vision) (7)
 - [Video](#video) (2)
-- [Running locally](#running-locally) · [Intended use](#intended-use) · [GitHub Pages](#publishing-with-github-pages) · [Custom OpenCV.js build](#custom-opencvjs-build) · [Repository layout](#repository-layout) · [Credits and licences](#credits-and-licences)
+- [Intended use](#intended-use) · [Custom OpenCV.js build](#custom-opencvjs-build) · [Repository layout](#repository-layout) · [Credits and licences](#credits-and-licences)
 
 
 ## Basics
@@ -418,23 +418,6 @@ Record the background, then a cloth of one colour turns invisible (Lab colour ma
 *Webcam · Sample* — [Open demo](https://akbartus.github.io/OpenCV-Examples-in-JavaScript/invisibility_cloak/invisibilityCloak.html) · [page source](invisibility_cloak/invisibilityCloak.html) · [barebones code](invisibility_cloak/invisibilityCloak.barebones.html)
 <br clear="right">
 
-
-## Running locally
-
-The pages load OpenCV.js and sample media with `fetch` / `<video>`, so open them through a local web server, not
-as `file://` URLs. The server should support HTTP range requests (needed for seeking in the sample videos):
-
-```bash
-npx http-server -p 8080 -c-1
-```
-
-then open http://localhost:8080/. (`python3 -m http.server` also works for most pages, but it does not support range
-requests, so the frame-by-frame video demos may not seek.) Camera access needs `localhost` or HTTPS.
-
-## Publishing with GitHub Pages
-
-Settings → Pages → *Deploy from a branch* → branch `main`, folder `/ (root)` → Save. After a minute the gallery is at
-https://akbartus.github.io/OpenCV-Examples-in-JavaScript/. Everything is static; the custom OpenCV.js build (about 11 MB) is served from the repository.
 
 ## Custom OpenCV.js build
 

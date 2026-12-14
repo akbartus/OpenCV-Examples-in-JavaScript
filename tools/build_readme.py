@@ -75,7 +75,7 @@ open in a browser.
 
 ## Contents
 """ + '\n'.join(f"- [{s}](#{re.sub(r'[^a-z0-9 -]', '', s.lower()).replace(' ', '-')}) ({len(t)})" for s, t in sections) + """
-- [Running locally](#running-locally) · [Intended use](#intended-use) · [GitHub Pages](#publishing-with-github-pages) · [Custom OpenCV.js build](#custom-opencvjs-build) · [Repository layout](#repository-layout) · [Credits and licences](#credits-and-licences)
+- [Intended use](#intended-use) · [Custom OpenCV.js build](#custom-opencvjs-build) · [Repository layout](#repository-layout) · [Credits and licences](#credits-and-licences)
 """]
 
 for name, tiles in sections:
@@ -86,23 +86,6 @@ for name, tiles in sections:
         out.append(f"### {title}\n\n{img}{desc}.\n\n*{' · '.join(tags)}* — {links}\n<br clear=\"right\">\n")
 
 out.append(f"""
-## Running locally
-
-The pages load OpenCV.js and sample media with `fetch` / `<video>`, so open them through a local web server, not
-as `file://` URLs. The server should support HTTP range requests (needed for seeking in the sample videos):
-
-```bash
-npx http-server -p 8080 -c-1
-```
-
-then open http://localhost:8080/. (`python3 -m http.server` also works for most pages, but it does not support range
-requests, so the frame-by-frame video demos may not seek.) Camera access needs `localhost` or HTTPS.
-
-## Publishing with GitHub Pages
-
-Settings → Pages → *Deploy from a branch* → branch `main`, folder `/ (root)` → Save. After a minute the gallery is at
-{PAGES}. Everything is static; the custom OpenCV.js build (about 11 MB) is served from the repository.
-
 ## Custom OpenCV.js build
 
 Most examples use the official `https://docs.opencv.org/4.10.0/opencv.js`. The 3D-vision examples (RAPID / OLS / GOS
