@@ -70,11 +70,11 @@ open in a browser.
 > [!NOTE]
 > These examples are for learning: they show step by step how computer-vision methods work. They are not
 > production-ready and come with no warranty (see [LICENSE](LICENSE)). Before reusing anything, check the licences of
-> the code, models and media ([CREDITS.md](CREDITS.md)) and see [Intended use](#intended-use).
+> the code, models and media in [CREDITS.md](CREDITS.md).
 
 ## Contents
 """ + '\n'.join(f"- [{s}](#{re.sub(r'[^a-z0-9 -]', '', s.lower()).replace(' ', '-')}) ({len(t)})" for s, t in sections) + """
-- [Intended use](#intended-use) · [Custom OpenCV.js build](#custom-opencvjs-build) · [Repository layout](#repository-layout) · [Credits and licences](#credits-and-licences)
+- [Custom OpenCV.js build](#custom-opencvjs-build) · [Repository layout](#repository-layout) · [Credits and licences](#credits-and-licences)
 """]
 
 for name, tiles in sections:
@@ -105,18 +105,6 @@ cv = await cv;
 - `tools/` — thumbnail and README generators, scripts that drew the generated sample images
 - `custom_opencv_build/` — how `opencv_rapid.js` is built
 - `third_party_licenses/` — licence texts of MIT-licensed projects whose media or ideas are used
-
-## Intended use
-
-This repository is a learning resource: for studying, teaching and experimenting with computer vision in the browser.
-
-- **Not for commercial or production use.** The demos are written to be read and understood, not to be relied on. They
-  come with no warranty and no guarantee of accuracy, robustness, security or performance, and they have not been tested
-  on every browser or device.
-- **Not for decisions about people.** The person-detection, number-plate and similar demos only illustrate algorithms. Do not use them to identify, track or monitor people.
-- **Media licences.** Sample images and videos keep their own licences (CC0, CC BY, CC BY-SA and others, listed in
-  [CREDITS.md](CREDITS.md)). Some require attribution or share-alike, and photos of people can carry personality rights.
-  Reuse them only under their own terms.
 
 ## Credits and licences
 
