@@ -3,7 +3,18 @@
 with its thumbnail (thumbs/*.jpg, made by tools/thumbnails.mjs), description, tags and links.
 Usage:  python3 tools/build_readme.py
 """
-import html, os, re
+import html, os, re, subprocess
+
+# Highlights shown as a grid at the top of the README: (page, caption). Images are uniform 16:10 crops of the gallery
+# thumbnails, written to thumbs/showcase/ with ffmpeg (cover-scale, then centre crop).
+SHOWCASE = [   # (page, caption, zoom: 1 = whole thumbnail, > 1 = tighter centre crop)
+    ('structure_from_motion/pipeline.html', 'Multi-view 3D reconstruction', 1.45),
+    ('curved_image_tracking/index.html', 'Curved image tracking', 1),
+    ('rgbd_processing/index.html', 'RGB-D processing and odometry', 1),
+    ('aruco_markers/arucoPoseThreejs.html', 'ArUco marker pose + three.js', 1),
+    ('dpm_detection/index.html', 'Object detection with DPM', 1),
+    ('deformable_tracking/deformableTracking.html', 'Deformable surface tracking', 1),
+]
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 PAGES = 'https://akbartus.github.io/OpenCV-Examples-in-JavaScript/'
@@ -26,6 +37,21 @@ for m in re.finditer(r'<h2 class="section-title">(.*?)</h2>\s*<div class="grid">
     sections.append((text(m.group(1)), tiles))
 
 n = sum(len(t) for _, t in sections)
+
+def showcase_md():
+    os.makedirs(os.path.join(ROOT, 'thumbs', 'showcase'), exist_ok=True)
+    cells = []
+    for href, cap, zoom in SHOWCASE:
+        name = href[:-5].replace('/', '__') + '.jpg'
+        src_img, dst = os.path.join(ROOT, 'thumbs', name), os.path.join(ROOT, 'thumbs', 'showcase', name)
+        if not os.path.exists(src_img): continue
+        if True:   # cheap: always rebuild, so zoom changes apply
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', src_img, '-vf',
+                            f'scale={round(480 * zoom)}:{round(300 * zoom)}:force_original_aspect_ratio=increase,crop=480:300', '-q:v', '3', dst], check=True)
+        cells.append(f'<td align="center" width="33%"><a href="{PAGES}{href}"><img src="thumbs/showcase/{name}" '
+                     f'alt="{cap}"></a><br><sub><b>{cap}</b></sub></td>')
+    rows = ['<tr>' + ''.join(cells[i:i + 3]) + '</tr>' for i in range(0, len(cells), 3)]
+    return '<table>\n' + '\n'.join(rows) + '\n</table>'
 out = [f"""# OpenCV.js Examples
 
 Computer vision that runs entirely in the browser: **{n} self-contained examples** with plain HTML, CSS, JavaScript and
@@ -34,6 +60,8 @@ Every example has a built-in real sample image or video, so it works without a c
 your camera.
 
 **Live gallery:** {PAGES}
+
+{showcase_md()}
 
 Each page has a **"&lt;/&gt; Show code"** button that opens a *barebones* version of the demo: one short HTML file
 (HTML + one `<style>` + one `<script>` + OpenCV.js, nothing else) with numbered comments, which you can copy, save and

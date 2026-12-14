@@ -7,6 +7,11 @@ your camera.
 
 **Live gallery:** https://akbartus.github.io/OpenCV-Examples-in-JavaScript/
 
+<table>
+<tr><td align="center" width="33%"><a href="https://akbartus.github.io/OpenCV-Examples-in-JavaScript/structure_from_motion/pipeline.html"><img src="thumbs/showcase/structure_from_motion__pipeline.jpg" alt="Multi-view 3D reconstruction"></a><br><sub><b>Multi-view 3D reconstruction</b></sub></td><td align="center" width="33%"><a href="https://akbartus.github.io/OpenCV-Examples-in-JavaScript/curved_image_tracking/index.html"><img src="thumbs/showcase/curved_image_tracking__index.jpg" alt="Curved image tracking"></a><br><sub><b>Curved image tracking</b></sub></td><td align="center" width="33%"><a href="https://akbartus.github.io/OpenCV-Examples-in-JavaScript/rgbd_processing/index.html"><img src="thumbs/showcase/rgbd_processing__index.jpg" alt="RGB-D processing and odometry"></a><br><sub><b>RGB-D processing and odometry</b></sub></td></tr>
+<tr><td align="center" width="33%"><a href="https://akbartus.github.io/OpenCV-Examples-in-JavaScript/aruco_markers/arucoPoseThreejs.html"><img src="thumbs/showcase/aruco_markers__arucoPoseThreejs.jpg" alt="ArUco marker pose + three.js"></a><br><sub><b>ArUco marker pose + three.js</b></sub></td><td align="center" width="33%"><a href="https://akbartus.github.io/OpenCV-Examples-in-JavaScript/dpm_detection/index.html"><img src="thumbs/showcase/dpm_detection__index.jpg" alt="Object detection with DPM"></a><br><sub><b>Object detection with DPM</b></sub></td><td align="center" width="33%"><a href="https://akbartus.github.io/OpenCV-Examples-in-JavaScript/deformable_tracking/deformableTracking.html"><img src="thumbs/showcase/deformable_tracking__deformableTracking.jpg" alt="Deformable surface tracking"></a><br><sub><b>Deformable surface tracking</b></sub></td></tr>
+</table>
+
 Each page has a **"&lt;/&gt; Show code"** button that opens a *barebones* version of the demo: one short HTML file
 (HTML + one `<style>` + one `<script>` + OpenCV.js, nothing else) with numbered comments, which you can copy, save and
 open in a browser.
