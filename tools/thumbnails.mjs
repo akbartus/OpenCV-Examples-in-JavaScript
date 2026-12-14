@@ -56,7 +56,7 @@ export const OVERRIDES = {
     })()` },
     'background_removal/backgroundSubtractionMOG2.html': { wait: 6, pick: '#compOut' },
     // before | after split view shows what the effect does
-    'invisibility_cloak/invisibilityCloak.html': { wait: 7, pick: '#view', start: `(async () => {
+    'invisibility_cloak/invisibilityCloak.html': { wait: 2.8, pick: '#view', start: `(async () => {
         document.getElementById('btnSample').click();
         await new Promise(r => setTimeout(r, 1500));
         const v = document.getElementById('viewMode'); v.value = 'split'; v.dispatchEvent(new Event('change'));

@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Real-time Invisibility Cloak · OpenCV.js</title>
+    <link rel="stylesheet" href="../assets/style.css">
+    <script src="../assets/ui.js"></script>
+    <style>
+        #view { cursor: crosshair; }
+        .credit { font-size: 12px; color: var(--on-surface-variant, #5f6368); max-width: 640px; }
+        .swatch { width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--outline); display: inline-block; }
+    </style>
+</head>
+
+<body>
+    <h1>Real-time invisibility cloak</h1>
+    <p class="lead">Record the scene without the cloth, then every pixel of the cloth's colour is replaced by that
+        background plate, so the cloth (and whatever it covers) disappears. The built-in sample (a street scene we rendered ourselves) makes a red bus and a red car vanish, while a white van stays. Colour segmentation in Lab colour space,
+        morphology + contour hole filling, a temporally smoothed and feathered mask, and an alpha blend with colour
+        spill removal, at camera frame rate.</p>
+    <span id="status">Loading OpenCV.js…</span>
+
+    <div class="toolbar">
+        <button id="btnSample" disabled>Play sample</button>
+        <button id="btnCam" class="outlined" disabled>Use camera</button>
+        <button id="btnCalib" class="outlined" disabled>Calibrate colour</button>
+        <button id="btnBg" class="outlined" disabled>Capture background</button>
+        <label>View
+            <select id="viewMode">
+                <option value="result">Result</option>
+                <option value="split">Before | after (left: input, right: result)</option>
+                <option value="mask">Mask</option>
+                <option value="input">Input</option>
+                <option value="plate">Background plate</option>
+            </select>
+        </label>
+    </div>
+    <div class="toolbar">
+        <label>Cloak colour
+            <select id="preset">
+                <option value="red">Red</option>
+                <option value="green">Green</option>
+                <option value="blue">Blue</option>
+                <option value="custom">Calibrated / picked</option>
+            </select>
+        </label>
+        <span class="swatch" id="swatch"></span>
+        <label>Hue ± <input type="range" id="hueTol" min="8" max="60" value="28"> <span id="hueTolV">28</span>°</label>
+        <label>Min chroma <input type="range" id="chromaMin" min="5" max="80" value="20"> <span id="chromaMinV">20</span></label>
+        <label>Feather <input type="range" id="feather" min="0" max="10" value="4"> <span id="featherV">4</span> px</label>
+        <label><input type="checkbox" id="hullFill"> Convex hull fill</label>
+    </div>
+
+    <div class="row">
+        <figure><canvas id="view"></canvas><figcaption id="caption">Camera: hold the cloth so it fills the dashed box and press "Calibrate colour" (or click on the cloth).</figcaption></figure>
+    </div>
+    <pre id="info"></pre>
+    <p class="credit" id="credit" hidden></p>
+
+    <script>
+        /* Pipeline, every frame (W x H = 640 x 480 or 640 x 360; the mask is computed at half size, which is
+         * 4x cheaper and the mask is blurred anyway):
+         *   1. Colour model in Lab. L is lightness; a (green..red) and b (blue..yellow) are the colour.
+         *      Shading and folds change L a lot but the DIRECTION of (a, b) very little, so a pixel belongs to
+         *      the cloth if its (a, b) vector points the same way as the cloth's (hue angle within ± tol) and is
+         *      long enough (chroma >= min). Angles wrap around, so red needs no special case. The test is
+         *      precomputed into a 256 x 256 lookup table indexed by (a, b): one table read per pixel.
+         *   2. Mask cleanup: open (remove speckles), close (bridge small gaps), then findContours + drawContours
+         *      FILLED for every blob larger than 0.4 % of the frame: holes inside the cloth (prints, deep shadow
+         *      folds, the hand holding it) are filled and small false detections are dropped.
+         *      "Convex hull fill" (used for the sample's vehicles): first a tall closing joins parts split by a
+         *      horizontal band (the bus windows), then each blob is replaced by its convex hull, which also swallows
+         *      the windows, doors and wheels that are not red but belong to the object.
+         *   3. Temporal stability: m = max(mask, 0.6 * m_previous). The mask appears instantly but fades over a
+         *      few frames, so a pixel that drops out for one frame no longer flickers.
+         *   4. Soft edges: dilate a little (to cover the cloth's anti-aliased rim), Gaussian blur = feathered alpha.
+         *      Colour spill: cloth-coloured pixels just outside the mask get the alpha of their colour score,
+         *      and the live frame is desaturated where alpha is between 0 and 1, so no coloured fringe is left.
+         *   5. Blend: out = plate * a + frame * (1 - a)   (per pixel, in floating point).
+         *
+         * Background plate (the camera must not move afterwards): the per-pixel MEDIAN of N frames of the empty
+         * scene (the median removes sensor noise and anyone briefly walking through). The sample is rendered
+         * from a fixed camera and starts with 2.5 s of empty street, so its plate is the median of 15 of those
+         * frames. (For a clip with no empty frame, plate: 'aware' takes a COLOUR-AWARE median of frames spread
+         * over the clip: per pixel, samples in which that pixel is cloth-coloured are left out.)
+         *
+         * Colour calibration: from the pixels in the box (or around a click), the circular mean of their (a, b)
+         * angle, the circular standard deviation (tolerance = 2.5 sigma, clamped to 15..45 degrees) and the
+         * chroma distribution (min chroma = half of the 5th percentile).
+         * (Calibration-box idea and circular hue statistics inspired by github.com/madebyparth/invisibility-cloak, MIT.) */
+        const $ = id => document.getElementById(id);
+        let W = 640, H = 480, w = 320, h = 240;      // full size and mask (half) size
+        // Built-in samples. plate: 'empty' = median of frames in [0, emptyEnd] s (fixed camera, empty scene first);
+        // 'aware' = colour-aware median of frames spread over the whole clip (no empty frame available).
+        const SAMPLES = {
+            // red_vehicle_street.mp4: own render (tools/asset_generators/cloak_clip_gen.py), 640x360, 30 fps, 10 s:
+            // empty street until 2.55 s, a red bus (2.6-6.6 s), a red car (6.7-8.5 s), a white van that must stay (7.8-9.8 s)
+            street: { src: 'red_vehicle_street.mp4', fps: 30, plate: 'empty', emptyEnd: 2.5, plateSamples: 15,
+                   colour: { rgb: [200, 30, 40], ang: 35, tol: 18, cMin: 24 }, hull: true,   // vehicle red (Lab hue ~35 deg); min chroma keeps stone, skin and brown clothes out
+                   credit: 'Sample video: our own render (<code>tools/asset_generators/cloak_clip_gen.py</code>, MIT) of a procedural street with ' +
+                           '<a href="https://polyhaven.com/license">CC0</a> textures from Poly Haven: ' +
+                           '<a href="https://polyhaven.com/a/asphalt_02">Asphalt 02</a> (Rob Tuytel), ' +
+                           '<a href="https://polyhaven.com/a/concrete_pavement">Concrete Pavement</a> (Charlotte Baglioni), ' +
+                           '<a href="https://polyhaven.com/a/concrete_wall_008">Concrete Wall 008</a> (Charlotte Baglioni, Dario Barresi), ' +
+                           '<a href="https://polyhaven.com/a/beige_wall_001">Beige Wall 001</a> (Dimitrios Savva, Rico Cilliers), ' +
+                           '<a href="https://polyhaven.com/a/concrete_tile_facade">Concrete Tile Facade</a> (Charlotte Baglioni).' }
+        };
+        let SAMPLE = SAMPLES.street;
+        const PRESETS = { red: [200, 30, 35], green: [30, 160, 60], blue: [30, 70, 200] };   // RGB, converted to Lab
+
+        // Mats, allocated for the current size by alloc()
+        let frame, rgb, small, lab, score, bin, filled, held, alphaS, alphaF, near, plate = null;
+        let contours, hierarchy, k3, k7, kNear, kTall, hull;
+        const lut = new Uint8Array(256 * 256);           // (a, b) -> cloth score 0..255
+        const target = { ang: 0, chroma: 60 };          // cloth colour: angle (radians) and chroma in the (a, b) plane
+        let video = null, stream = null, source = null;  // source: null | 'sample' | 'camera'
+        let readFrame = null, calibrated = false, capture = null, out = null;
+        const grabCanvas = document.createElement('canvas');
+        const grabCtx = grabCanvas.getContext('2d', { willReadFrequently: true });
+
+        window.Module = {
+            onRuntimeInitialized() {
+                $('status').textContent = 'OpenCV.js is ready';
+                k3 = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(3, 3));
+                k7 = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(7, 7));
+                kNear = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(9, 9));
+                kTall = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 31));    // joins blobs split by a horizontal band
+                hull = new cv.Mat();
+                contours = new cv.MatVector(); hierarchy = new cv.Mat();
+                alloc(640, 480);
+                ['btnSample', 'btnCam', 'btnBg', 'btnCalib'].forEach(id => $(id).disabled = false);
+                setPreset();
+                requestAnimationFrame(loop);
+            }
+        };
+
+        function alloc(fw, fh) {
+            if (frame && W === fw && H === fh) return;
+            if (frame) [frame, rgb, small, lab, score, bin, filled, held, alphaS, alphaF, near].forEach(m => m.delete());
+            if (plate) { plate.delete(); plate = null; }
+            W = fw; H = fh; w = W >> 1; h = H >> 1;
+            frame = new cv.Mat(H, W, cv.CV_8UC4); rgb = new cv.Mat(H, W, cv.CV_8UC3);
+            small = new cv.Mat(); lab = new cv.Mat(); score = new cv.Mat(h, w, cv.CV_8UC1); bin = new cv.Mat();
+            filled = new cv.Mat(h, w, cv.CV_8UC1); held = cv.Mat.zeros(h, w, cv.CV_8UC1);
+            alphaS = new cv.Mat(); alphaF = new cv.Mat(); near = new cv.Mat();
+            $('view').width = W; $('view').height = H;
+            out = $('view').getContext('2d').createImageData(W, H);
+            grabCanvas.width = W; grabCanvas.height = H;
+        }
+
+        // ---------- colour model ----------
+        function rgbToLab(c) {
+            const m = cv.matFromArray(1, 1, cv.CV_8UC3, c), l = new cv.Mat();
+            cv.cvtColor(m, l, cv.COLOR_RGB2Lab);
+            const r = [l.data[0], l.data[1], l.data[2]]; m.delete(); l.delete(); return r;
+        }
+        function setTargetFromRgb(c) {
+            const [, a, b] = rgbToLab(c);
+            target.ang = Math.atan2(b - 128, a - 128); target.chroma = Math.hypot(a - 128, b - 128);
+            updateSwatch(c); buildLut();
+        }
+        // LUT[a * 256 + b]: 255 well inside the cone (angle within tol, chroma above min), with soft
+        // 8-degree / 6-unit ramps at its border so the score can also serve as a soft alpha.
+        function buildLut() {
+            const tol = +$('hueTol').value * Math.PI / 180, ramp = 8 * Math.PI / 180, cMin = +$('chromaMin').value;
+            for (let a = 0; a < 256; a++) for (let b = 0; b < 256; b++) {
+                const da = a - 128, db = b - 128, C = Math.hypot(da, db);
+                let d = Math.abs(Math.atan2(db, da) - target.ang); if (d > Math.PI) d = 2 * Math.PI - d;
+                const sA = Math.min(1, Math.max(0, (tol - d) / ramp + 0.5));
+                const sC = Math.min(1, Math.max(0, (C - cMin) / 6 + 0.5));
+                lut[a * 256 + b] = Math.round(255 * sA * sC);
+            }
+        }
+        function setPreset() {
+            const p = $('preset').value;
+            if (p !== 'custom') { setTargetFromRgb(PRESETS[p]); calibrated = false; }
+        }
+        function updateSwatch(c) { $('swatch').style.background = `rgb(${c[0]},${c[1]},${c[2]})`; }
+        function setSlider(id, v) { $(id).value = v; $(id + 'V').textContent = v; }
+        $('preset').onchange = setPreset;
+        for (const id of ['hueTol', 'chromaMin', 'feather']) $(id).oninput = () => { $(id + 'V').textContent = $(id).value; buildLut(); };
+
+        // Sampling box in the centre of the frame (15 % of the short side, at least 60 px)
+        const box = () => { const s = Math.max(60, Math.round(Math.min(W, H) * 0.15)); return { x: (W - s) >> 1, y: (H - s) >> 1, s }; };
+
+        // Calibrate from a square region of the current frame (full-size coordinates).
+        function calibrateFrom(x0, y0, size) {
+            x0 = Math.max(0, Math.min(W - size, x0)); y0 = Math.max(0, Math.min(H - size, y0));
+            cv.cvtColor(frame, rgb, cv.COLOR_RGBA2RGB);
+            const roi = rgb.roi(new cv.Rect(x0, y0, size, size)), patch = roi.clone(), l = new cv.Mat();
+            cv.cvtColor(patch, l, cv.COLOR_RGB2Lab);
+            let sx = 0, sy = 0, n = 0, R = 0, G = 0, B = 0; const C = [];
+            for (let i = 0; i < l.data.length; i += 3) {
+                const da = l.data[i + 1] - 128, db = l.data[i + 2] - 128, c = Math.hypot(da, db);
+                if (c < 10 || l.data[i] < 20) continue;             // grey or black pixels carry no reliable colour
+                sx += da / c; sy += db / c; C.push(c); n++;
+                R += patch.data[i]; G += patch.data[i + 1]; B += patch.data[i + 2];
+            }
+            roi.delete(); patch.delete(); l.delete();
+            if (n < 20) { $('caption').textContent = 'Not enough coloured pixels there: fill the box with the cloth.'; return false; }
+            const mx = sx / n, my = sy / n, Rl = Math.min(Math.hypot(mx, my), 1 - 1e-9);
+            const std = Math.sqrt(-2 * Math.log(Rl)) * 180 / Math.PI;     // circular standard deviation, degrees
+            target.ang = Math.atan2(my, mx);
+            C.sort((u, v) => u - v);
+            target.chroma = C[C.length >> 1];
+            const tol = Math.round(Math.min(45, Math.max(15, 2.5 * std)));
+            const cMin = Math.round(Math.max(8, C[Math.floor(C.length * 0.05)] * 0.5));
+            setSlider('hueTol', tol); setSlider('chromaMin', cMin);
+            $('preset').value = 'custom'; calibrated = true;
+            updateSwatch([R / n, G / n, B / n].map(Math.round)); buildLut();
+            $('caption').textContent = `Calibrated from ${n} pixels: hue angle ${(target.ang * 180 / Math.PI).toFixed(0)}° ± ${tol}° (circular σ ${std.toFixed(1)}°), chroma ≥ ${cMin} (median ${target.chroma.toFixed(0)}).`;
+            return true;
+        }
+        $('btnCalib').onclick = () => { if (!readFrame) return; const b = box(); calibrateFrom(b.x, b.y, b.s); };
+        $('view').addEventListener('click', e => {
+            if (!readFrame) return;
+            const r = $('view').getBoundingClientRect();
+            const x = Math.round((e.clientX - r.left) * W / r.width), y = Math.round((e.clientY - r.top) * H / r.height);
+            calibrateFrom(x - 10, y - 10, 21);                         // 21 x 21 patch around the click
+        });
+
+        // ---------- sources (each button is a start / stop toggle) ----------
+        function stopSource() {
+            if (video) { video.pause(); video.removeAttribute('src'); video.srcObject = null; video.load(); video = null; }
+            if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+            readFrame = null; source = null; capture = null; held.setTo(new cv.Scalar(0));
+            $('btnSample').textContent = 'Play sample'; $('btnCam').textContent = 'Use camera';
+            $('credit').hidden = true;
+        }
+
+
+        $('btnCam').onclick = async () => {
+            if (source === 'camera') { stopSource(); $('info').textContent = 'Camera stopped.'; return; }
+            stopSource();
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+            } catch (err) { $('status').textContent = 'Camera error: ' + err.message; return; }
+            const v = document.createElement('video'); v.muted = true; v.playsInline = true;
+            v.srcObject = stream; await v.play(); video = v; source = 'camera'; $('btnCam').textContent = 'Stop camera';
+            alloc(640, 480);
+            if (plate) { plate.delete(); plate = null; }
+            if ($('preset').value === 'custom') $('preset').value = 'red';
+            setPreset();
+            let last = -1;
+            readFrame = () => {
+                if (v.readyState < 2 || v.currentTime === last) return false;
+                last = v.currentTime;
+                grabCtx.save(); grabCtx.scale(-1, 1);                  // mirror, like a selfie view
+                const s = Math.max(W / v.videoWidth, H / v.videoHeight), dw = v.videoWidth * s, dh = v.videoHeight * s;
+                grabCtx.drawImage(v, -(W + dw) / 2, (H - dh) / 2, dw, dh); grabCtx.restore();
+                frame.data.set(grabCtx.getImageData(0, 0, W, H).data);
+                return true;
+            };
+            $('info').textContent = '1) Hold the cloth so it fills the dashed box and press "Calibrate colour" (or pick a preset).\n' +
+                '2) Put the cloth down, press "Capture background" and step out of the picture during the 3 s countdown.\n' +
+                '3) Come back holding the cloth.';
+        };
+
+        // Sample: the selected clip; its plate is built from the clip itself (see SAMPLES).
+        $('btnSample').onclick = async () => {
+            if (source === 'sample') { stopSource(); $('info').textContent = 'Sample stopped.'; return; }
+            stopSource();
+            SAMPLE = SAMPLES.street;
+            $('credit').innerHTML = SAMPLE.credit;
+            const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.loop = true; v.preload = 'auto';
+            // Load the whole (small) file as a blob: seeking then works even on servers without HTTP range requests.
+            if (!SAMPLE.blobUrl) SAMPLE.blobUrl = URL.createObjectURL(await (await fetch(SAMPLE.src)).blob());
+            v.src = SAMPLE.blobUrl;
+            await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('cannot load ' + SAMPLE.src)); });
+            video = v; source = 'sample'; $('btnSample').textContent = 'Stop'; $('credit').hidden = false;
+            alloc(v.videoWidth, v.videoHeight);
+            readFrame = drawVideoFrame;
+            const c = SAMPLE.colour;
+            setSlider('hueTol', c.tol); setSlider('chromaMin', c.cMin);
+            setTargetFromRgb(c.rgb);                                    // hue angle of that RGB colour (+ LUT)
+            if (c.ang !== undefined) { target.ang = c.ang * Math.PI / 180; buildLut(); }
+            $('preset').value = 'custom';
+            $('hullFill').checked = !!SAMPLE.hull;
+            await buildSamplePlate(v);
+            if (source !== 'sample') return;                            // stopped while the plate was being built
+            v.currentTime = 0; lastVideoTime = -1; await v.play().catch(() => {});
+        };
+        let lastVideoTime = -1;
+        function drawVideoFrame(force) {
+            const v = video;
+            if (!v || v.readyState < 2 || (!force && v.currentTime === lastVideoTime)) return false;
+            lastVideoTime = v.currentTime;
+            grabCtx.drawImage(v, 0, 0, W, H);
+            frame.data.set(grabCtx.getImageData(0, 0, W, H).data);
+            return true;
+        }
+        const seek = (v, t) => new Promise(res => { v.onseeked = () => { v.onseeked = null; res(); }; v.currentTime = t; });
+        // 'empty': N frames of the empty street at the start of the clip, plain per-pixel median.
+        // 'aware': N frames spread over the clip and, per pixel, the median of the samples in which that pixel
+        //          is NOT cloth-coloured (colour-aware median), for clips without an empty frame.
+        async function buildSamplePlate(v) {
+            const N = SAMPLE.plateSamples, aware = SAMPLE.plate === 'aware', t0 = performance.now();
+            const n = Math.floor((aware ? v.duration : SAMPLE.emptyEnd) * SAMPLE.fps);    // frames to choose from
+            capture = { frames: [], masks: [], n: N };
+            for (let k = 0; k < N && source === 'sample'; k++) {
+                await seek(v, (Math.round(k * (n - 1) / (N - 1)) + 0.5) / SAMPLE.fps); drawVideoFrame(true);
+                if (aware) { held.setTo(new cv.Scalar(0)); cloakAlpha(); addCaptureFrame(alphaF.data.slice()); }
+                else addCaptureFrame();
+                $('info').textContent = `Building the background plate: frame ${k + 1} / ${N}…`;
+            }
+            if (source !== 'sample') return;
+            finishCapture();
+            $('info').textContent = (aware ? `Plate = colour-aware median of ${N} frames spread over the clip` : `Plate = median of ${N} empty frames from the first ${SAMPLE.emptyEnd} s`) + ` (${(performance.now() - t0).toFixed(0)} ms).`;
+        }
+
+        // ---------- background capture: per-pixel median of N frames ----------
+        // `mask` (optional, W x H): samples where mask > 0 (cloth) are left out of that pixel's median.
+        function addCaptureFrame(mask) {
+            cv.cvtColor(frame, rgb, cv.COLOR_RGBA2RGB); capture.frames.push(rgb.data.slice());
+            if (mask) capture.masks.push(mask);
+        }
+        $('btnBg').onclick = () => {
+            if (!readFrame) return;
+            if (source === 'sample') { $('info').textContent = 'The sample builds its plate from its own empty frames.'; return; }
+            let s = 3;
+            const tick = () => {
+                if (s > 0) { $('info').textContent = `Capturing the background in ${s}… step out of the picture`; s--; setTimeout(tick, 1000); }
+                else capture = { frames: [], masks: [], n: 15 };
+            };
+            tick();
+        };
+        function finishCapture() {
+            const n = capture.frames.length, p = new cv.Mat(H, W, cv.CV_8UC3), d = p.data, f = capture.frames, ms = capture.masks || [];
+            const vals = new Uint8Array(n), all = new Uint8Array(n);
+            for (let px = 0, i = 0; px < W * H; px++) for (let c = 0; c < 3; c++, i++) {
+                let m = 0;
+                for (let k = 0; k < n; k++) { all[k] = f[k][i]; if (!ms.length || ms[k][px] === 0) vals[m++] = f[k][i]; }
+                if (m === 0) { all.sort(); d[i] = all[n >> 1]; }          // cloth in every sample: plain median
+                else { const s = vals.subarray(0, m); s.sort(); d[i] = s[m >> 1]; }
+            }
+            capture = null;
+            if (plate) plate.delete();
+            plate = p;
+            held.setTo(new cv.Scalar(0));
+            if (source === 'camera') $('info').textContent = 'Background captured. Now bring in the cloth.';
+        }
+
+        // ---------- per frame ----------
+        // Steps 1-4: builds `alphaF` (W x H, 0..255) from `frame`. Leaves the raw colour mask in `bin` and the
+        // cleaned, filled mask in `filled` (both half size).
+        function cloakAlpha() {
+            cv.cvtColor(frame, rgb, cv.COLOR_RGBA2RGB);
+            cv.resize(rgb, small, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+            cv.cvtColor(small, lab, cv.COLOR_RGB2Lab);
+            // 1. colour score from the (a, b) lookup table; very dark pixels (L < 12) carry no reliable colour
+            const L = lab.data, S = score.data;
+            for (let i = 0, j = 0; i < S.length; i++, j += 3) S[i] = L[j] < 12 ? 0 : lut[(L[j + 1] << 8) | L[j + 2]];
+            cv.threshold(score, bin, 127, 255, cv.THRESH_BINARY);
+            // 2. cleanup: open (speckles), close (small gaps), keep big blobs and fill their holes
+            cv.morphologyEx(bin, filled, cv.MORPH_OPEN, k3);
+            cv.morphologyEx(filled, filled, cv.MORPH_CLOSE, k7, new cv.Point(-1, -1), 2);
+            const useHull = $('hullFill').checked;
+            if (useHull) cv.morphologyEx(filled, filled, cv.MORPH_CLOSE, kTall);
+            cv.findContours(filled, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+            filled.setTo(new cv.Scalar(0));
+            const minArea = 0.004 * w * h;
+            for (let i = 0; i < contours.size(); i++) {
+                const c = contours.get(i);
+                if (cv.contourArea(c) >= minArea) {
+                    if (useHull) {                                       // fill the blob's convex hull instead
+                        cv.convexHull(c, hull, false, true);
+                        const hv = new cv.MatVector(); hv.push_back(hull);
+                        cv.drawContours(filled, hv, 0, new cv.Scalar(255), cv.FILLED); hv.delete();
+                    } else cv.drawContours(filled, contours, i, new cv.Scalar(255), cv.FILLED);
+                }
+                c.delete();
+            }
+            // 3. temporal smoothing: held = max(filled, 0.6 * held)
+            held.convertTo(held, -1, 0.6, 0);
+            cv.max(filled, held, held);
+            // 4. dilate + feather; colour spill: cloth-coloured pixels close to the mask keep their own score
+            const r = +$('feather').value;
+            cv.dilate(held, alphaS, k3);
+            if (r > 0) { const k = 2 * r + 1; cv.GaussianBlur(alphaS, alphaS, new cv.Size(k, k), 0); }
+            cv.dilate(held, near, kNear);
+            cv.min(near, score, near);
+            cv.max(alphaS, near, alphaS);
+            cv.resize(alphaS, alphaF, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR);
+        }
+
+        // 5. out = plate * a + frame * (1 - a); in the soft band the frame is desaturated (spill removal)
+        function blend(o) {
+            const A = alphaF.data, F = rgb.data, B = plate.data;
+            for (let i = 0, j = 0, k = 0; i < A.length; i++, j += 3, k += 4) {
+                const a = A[i] / 255;
+                let r = F[j], g = F[j + 1], b = F[j + 2];
+                if (a > 0 && a < 1) { const y = 0.299 * r + 0.587 * g + 0.114 * b; r += (y - r) * a; g += (y - g) * a; b += (y - b) * a; }
+                o[k] = B[j] * a + r * (1 - a); o[k + 1] = B[j + 1] * a + g * (1 - a); o[k + 2] = B[j + 2] * a + b * (1 - a); o[k + 3] = 255;
+            }
+        }
+        function copyRgb(src, o, x0 = 0, x1 = W) {
+            for (let y = 0; y < H; y++) for (let x = x0; x < x1; x++) {
+                const j = (y * W + x) * 3, k = (y * W + x) * 4;
+                o[k] = src[j]; o[k + 1] = src[j + 1]; o[k + 2] = src[j + 2]; o[k + 3] = 255;
+            }
+        }
+
+        let frames = 0, fps = 0, lastT = performance.now();
+        function processFrame() {
+            const t0 = performance.now();
+            cloakAlpha();
+            const o = out.data, mode = $('viewMode').value;
+            if (plate) blend(o); else copyRgb(rgb.data, o);
+            const ms = performance.now() - t0;                            // cost of steps 1-5
+            if (mode === 'mask') for (let i = 0; i < alphaF.data.length; i++) { const v = alphaF.data[i]; o[4 * i] = o[4 * i + 1] = o[4 * i + 2] = v; }
+            else if (mode === 'plate' && plate) copyRgb(plate.data, o);
+            else if (mode === 'input' || !plate) copyRgb(rgb.data, o);
+            else if (mode === 'split') copyRgb(rgb.data, o, 0, W >> 1);  // left half: input, right half: result
+            const ctx = $('view').getContext('2d');
+            ctx.putImageData(out, 0, 0);
+            if (mode === 'split' && plate) {
+                ctx.fillStyle = '#fff'; ctx.fillRect((W >> 1) - 1, 0, 2, H);
+                ctx.font = '600 14px system-ui, sans-serif'; ctx.fillText('input', 10, 22); ctx.fillText('result', (W >> 1) + 10, 22);
+            }
+            if (source === 'camera' && !calibrated) {                    // show where to hold the cloth for calibration
+                const b = box(); ctx.setLineDash([6, 4]); ctx.strokeStyle = '#fbbc04'; ctx.lineWidth = 2; ctx.strokeRect(b.x, b.y, b.s, b.s); ctx.setLineDash([]);
+            }
+            const cover = cv.countNonZero(filled) / (w * h);
+            const now = performance.now(); fps = 0.9 * fps + 0.1 * 1000 / (now - lastT); lastT = now;
+            if (plate) $('info').textContent = `cloak covers ${(cover * 100).toFixed(1)}% of the frame   ${ms.toFixed(1)} ms/frame   ${fps.toFixed(0)} fps`;
+            window.__debug = { frames: ++frames, cover, ms, hasBackground: !!plate, source, W, H };
+            return cover;
+        }
+
+        function loop() {
+            if (readFrame && (source !== 'sample' || !capture) && readFrame()) {
+                if (capture && source === 'camera') {                       // collecting empty-scene frames
+                    addCaptureFrame();
+                    $('info').textContent = `Capturing the background: ${capture.frames.length} / ${capture.n}`;
+                    if (capture.frames.length >= capture.n) finishCapture();
+                    cv.imshow('view', rgb);
+                } else processFrame();
+            }
+            requestAnimationFrame(loop);
+        }
+
+        // Deterministic test from the console: seek to the given frames of the sample and process them
+        // (with the 3 previous frames first, so the temporal smoothing is warmed up).
+        //   await __cloakEval([60, 120, 180])  ->  [{ frame, cover, ms }, ...]
+        window.__cloakSeekFrame = async i => { await seek(video, (i + 0.5) / SAMPLE.fps); drawVideoFrame(true); };
+        window.__cloakEval = async list => {
+            if (source !== 'sample') await $('btnSample').onclick();
+            video.pause(); const res = [];
+            for (const i of list) {
+                held.setTo(new cv.Scalar(0));
+                for (let k = Math.max(0, i - 3); k <= i; k++) { await __cloakSeekFrame(k); processFrame(); }
+                res.push({ frame: i, cover: +window.__debug.cover.toFixed(4), ms: +window.__debug.ms.toFixed(1) });
+            }
+            return res;
+        };
+    </script>
+    <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+
+</html>

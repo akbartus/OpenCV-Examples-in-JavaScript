@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html>
+<!-- Invisibility cloak, minimal version. Needs red_vehicle_street.mp4 next to this file (or change VIDEO_URL).
+     Sample video: our own render (tools/asset_generators/cloak_clip_gen.py, MIT; 10 s, 640x360, 30 fps, no audio):
+     a fixed camera on a street, 2.5 s empty, then a red bus, a red car and a white van (which stays visible).
+     Textures: Poly Haven, CC0 (https://polyhaven.com/license): Asphalt 02 (Rob Tuytel), Concrete Pavement
+     (Charlotte Baglioni), Concrete Wall 008 (Charlotte Baglioni, Dario Barresi), Beige Wall 001 (Dimitrios Savva,
+     Rico Cilliers), Concrete Tile Facade (Charlotte Baglioni). -->
+<head>
+<meta charset="utf-8">
+<title>Invisibility cloak (barebones)</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 24px; color: #202124; }
+    button { padding: 8px 20px; margin-bottom: 12px; border: 0; border-radius: 18px; background: #1a73e8; color: #fff; cursor: pointer; }
+    button:disabled { background: #dadce0; cursor: default; }
+    canvas { display: block; max-width: 100%; border-radius: 8px; }
+    video { display: none; }
+</style>
+</head>
+<body>
+<button id="play" disabled>Play</button>
+<canvas id="out"></canvas>
+<video id="video" muted playsinline loop></video>
+
+<script>
+const VIDEO = document.getElementById('video'), BTN = document.getElementById('play');
+const VIDEO_URL = 'red_vehicle_street.mp4', EMPTY_SECONDS = 2.5;  // the clip starts with 2.5 s of empty street
+const W = 640, H = 360;
+const grab = document.createElement('canvas'); grab.width = W; grab.height = H;
+const ctx = grab.getContext('2d', { willReadFrequently: true });
+let src, rgb, hsv, mask, mask2, lo, hi, lo2, hi2, kOpen, kClose, kTall, hull, contours, hierarchy, plate;
+
+var Module = { onRuntimeInitialized: async () => {
+    src = new cv.Mat(H, W, cv.CV_8UC4); rgb = new cv.Mat(); hsv = new cv.Mat(); mask = new cv.Mat(); mask2 = new cv.Mat();
+    // cloak colour in HSV (OpenCV hue 0..179). Red wraps around 0, so it is two ranges OR-ed together.
+    lo = new cv.Mat(H, W, cv.CV_8UC3, [0, 110, 60, 0]);    hi = new cv.Mat(H, W, cv.CV_8UC3, [8, 255, 255, 0]);
+    lo2 = new cv.Mat(H, W, cv.CV_8UC3, [170, 110, 60, 0]); hi2 = new cv.Mat(H, W, cv.CV_8UC3, [179, 255, 255, 0]);
+    kOpen = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(5, 5));
+    kClose = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(15, 15));
+    kTall = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(9, 61));   // joins the bus body across its window band
+    contours = new cv.MatVector(); hierarchy = new cv.Mat(); hull = new cv.Mat();
+    // load the clip as a blob so that seeking works on any server
+    VIDEO.src = URL.createObjectURL(await (await fetch(VIDEO_URL)).blob());
+    await new Promise(r => VIDEO.readyState >= 2 ? r() : (VIDEO.onloadeddata = r));
+    plate = await backgroundPlate(15);
+    BTN.disabled = false;
+} };
+
+function readFrame() { ctx.drawImage(VIDEO, 0, 0, W, H); src.data.set(ctx.getImageData(0, 0, W, H).data); cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB); }
+
+// Soft cloak mask (0..255) of the frame in `rgb`, written to `mask`.
+function cloakMask() {
+    cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
+    cv.inRange(hsv, lo, hi, mask); cv.inRange(hsv, lo2, hi2, mask2);   // 1. pixels of the cloak colour
+    cv.bitwise_or(mask, mask2, mask);
+    cv.morphologyEx(mask, mask, cv.MORPH_OPEN, kOpen);                  // 2. remove speckles
+    cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, kClose);                //    bridge small gaps
+    cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, kTall);                 //    and the band of bus windows
+    cv.findContours(mask, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+    mask.setTo(new cv.Scalar(0));                                       // 3. redraw only big blobs as their
+    for (let i = 0; i < contours.size(); i++) {                         //    FILLED convex hull: windows, adverts
+        const c = contours.get(i);                                      //    and wheels go with the red body
+        if (cv.contourArea(c) > 0.004 * W * H) {                        //    (for a cloth, drawing the contour
+            cv.convexHull(c, hull, false, true);                        //    itself filled is enough)
+            const v = new cv.MatVector(); v.push_back(hull);
+            cv.drawContours(mask, v, 0, new cv.Scalar(255), cv.FILLED); v.delete();
+        }
+        c.delete();
+    }
+    cv.dilate(mask, mask, kOpen);                                       // 4. cover the cloth's rim, then feather
+    cv.GaussianBlur(mask, mask, new cv.Size(15, 15), 0);                //    the edge: soft alpha 0..255
+}
+
+// Background plate = per-pixel median of n frames of the empty street at the start of the clip (the median
+// removes noise and passers-by). The camera must not move. (Webcam: a few frames of the empty scene.)
+async function backgroundPlate(n) {
+    const frames = [];
+    for (let i = 0; i < n; i++) {
+        await new Promise(r => { VIDEO.onseeked = r; VIDEO.currentTime = (i + 0.5) * EMPTY_SECONDS / n; });
+        readFrame(); frames.push(rgb.data.slice());
+    }
+    const bg = new cv.Mat(H, W, cv.CV_8UC3), vals = new Uint8Array(n);
+    for (let p = 0; p < 3 * W * H; p++) {
+        for (let i = 0; i < n; i++) vals[i] = frames[i][p];
+        bg.data[p] = vals.sort()[n >> 1];
+    }
+    VIDEO.currentTime = 0;
+    return bg;
+}
+
+function processFrame() {
+    readFrame(); cloakMask();
+    // 5. alpha blend: out = plate * a + frame * (1 - a)
+    const a = mask.data, f = rgb.data, b = plate.data;
+    for (let p = 0, j = 0; p < W * H; p++, j += 3) {
+        if (a[p] === 0) continue;
+        const al = a[p] / 255;
+        f[j] += (b[j] - f[j]) * al; f[j + 1] += (b[j + 1] - f[j + 1]) * al; f[j + 2] += (b[j + 2] - f[j + 2]) * al;
+    }
+    cv.imshow('out', rgb);
+    if (!VIDEO.paused) requestAnimationFrame(processFrame);
+}
+
+BTN.onclick = () => {
+    if (VIDEO.paused) { VIDEO.play(); BTN.textContent = 'Stop'; requestAnimationFrame(processFrame); }
+    else { VIDEO.pause(); BTN.textContent = 'Play'; }
+};
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+</body>
+</html>
