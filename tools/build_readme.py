@@ -69,8 +69,8 @@ open in a browser.
 
 > [!NOTE]
 > These examples are for learning: they show step by step how computer-vision methods work. They are not
-> production-ready and come with no warranty (see [LICENSE](LICENSE)). Before reusing anything commercially, check the
-> licences of the code, models and media ([CREDITS.md](CREDITS.md)) and see [Intended use](#intended-use).
+> production-ready and come with no warranty (see [LICENSE](LICENSE)). Before reusing anything, check the licences of
+> the code, models and media ([CREDITS.md](CREDITS.md)) and see [Intended use](#intended-use).
 
 ## Contents
 """ + '\n'.join(f"- [{s}](#{re.sub(r'[^a-z0-9 -]', '', s.lower()).replace(' ', '-')}) ({len(t)})" for s, t in sections) + """
